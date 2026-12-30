@@ -1,0 +1,68 @@
+name: shardedunivers
+
+x-service: &service
+  # One tag per project, so another copy of this stack cannot change the image under a running one.
+  image: shardedunivers:local-${COMPOSE_PROJECT_NAME}
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ['no-new-privileges']
+  restart: unless-stopped
+
+services:
+  # Public entry: web page, player sockets, and all decisions about the map.
+  gateway:
+    <<: *service
+    build: .
+    command: node src/gateway/main.ts
+    ports:
+      - '${BIND:-127.0.0.1}:${PORT:-8080}:8080'
+    environment:
+      SPAWNER_URL: http://spawner:7100
+      SPLIT_AT:
+      MERGE_AT:
+      MAX_SHARDS:
+      MAX_PLAYERS:
+      MAX_BOTS:
+      MIN_REGION:
+      SPLIT_COOLDOWN_MS:
+      MERGE_COOLDOWN_MS:
+      WORLD_WIDTH:
+      WORLD_HEIGHT:
+      ORB_DENSITY:
+    networks: [world, control]
+    # Also decides the order of `down`: the gateway stops first, so nothing asks for new shards while they are removed.
+    depends_on: [spawner]
+
+  # The only service with access to Docker. It starts and removes the shard containers.
+  spawner:
+    <<: *service
+    build: .
+    command: node src/spawner/main.ts
+    user: root
+    stop_grace_period: 90s
+    environment:
+      PROJECT: ${COMPOSE_PROJECT_NAME}
+      SHARD_IMAGE: shardedunivers:local-${COMPOSE_PROJECT_NAME}
+      SHARD_NETWORK: ${COMPOSE_PROJECT_NAME}-world
+      GATEWAY_URL: ws://gateway:7000
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [control]
+
+  # Simulated people. Does nothing until the page asks for a crowd.
+  bots:
+    <<: *service
+    build: .
+    command: node src/bots/main.ts
+    environment:
+      GATEWAY_URL: http://gateway:8080
+    networks: [world]
+    depends_on: [gateway]
+
+networks:
+  # Shard containers join this one when they are created.
+  world:
+    name: ${COMPOSE_PROJECT_NAME}-world
+  control:
+    internal: true

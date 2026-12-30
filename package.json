@@ -1,0 +1,24 @@
+{
+  "name": "shardedunivers",
+  "version": "0.1.0",
+  "description": "A map that splits itself across Docker containers as players join",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "docker compose up --build",
+    "stop": "docker compose down",
+    "typecheck": "tsc",
+    "test": "node --test 'test/**/*.test.ts'",
+    "e2e": "node scripts/e2e.ts"
+  },
+  "dependencies": {
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.1.2"
+  }
+}

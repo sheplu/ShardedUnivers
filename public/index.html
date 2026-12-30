@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ShardedUnivers</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <main>
+      <canvas id="map" tabindex="0" aria-label="Map of the world, one colour per server"></canvas>
+      <form id="join">
+        <input id="name" maxlength="16" placeholder="Your name" autocomplete="off" aria-label="Your name" />
+        <button type="submit">Join the map</button>
+        <span id="full" role="status" hidden>The map is full, try again later.</span>
+      </form>
+      <p id="hint" hidden>
+        Move with WASD, the arrow keys, or by holding the mouse. Collect the dots.
+        <button type="button" id="zoom" aria-pressed="false">Whole map (M)</button>
+      </p>
+      <p id="offline" role="status" hidden>Connection lost, trying again…</p>
+    </main>
+    <aside>
+      <header>
+        <h1>ShardedUnivers</h1>
+        <p id="summary">Connecting…</p>
+        <p id="activity" role="status"></p>
+      </header>
+      <section>
+        <h2>Crowd</h2>
+        <label for="bots">Simulated players <output id="botCount" for="bots">0</output></label>
+        <input id="bots" type="range" min="0" max="400" step="1" value="0" />
+        <label class="check"><input id="gather" type="checkbox" /> Gather them in one spot</label>
+        <p class="note" id="rule"></p>
+      </section>
+      <section>
+        <h2>Servers</h2>
+        <ul id="shards"></ul>
+      </section>
+      <section>
+        <h2>Events</h2>
+        <ol id="events"></ol>
+      </section>
+    </aside>
+  </body>
+</html>
