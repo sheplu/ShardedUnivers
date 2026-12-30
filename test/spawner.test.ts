@@ -150,7 +150,8 @@ test('a create that takes very long is waited for, not forgotten', async (t) => 
 });
 
 test('stopping says so when docker is still creating a container', async (t) => {
-  const { containers, shards } = await fakeDocker(t, { createMs: 300 });
+  // Longer than the pause before one more try, which happens when the time is not quite over yet.
+  const { containers, shards } = await fakeDocker(t, { createMs: 1_500 });
   const creating = shards.create('s1', 'x');
   await sleep(10);
   await assert.rejects(shards.stop(50), /still creating s1/);
