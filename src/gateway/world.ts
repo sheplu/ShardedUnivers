@@ -79,6 +79,7 @@ export class World {
   /** Shard a second container is being started for. */
   #splitting: string | null = null;
   #lastShard = 0;
+  #lastPlayer = 0;
   #retryAt = 0;
   #lastReconcile = performance.now();
   #timer: NodeJS.Timeout | null = null;
@@ -123,10 +124,9 @@ export class World {
 
   join(name: string): string {
     const { world } = this.#options;
-    // Short, because every update repeats it for every player.
-    let id: string;
-    do id = crypto.randomUUID().slice(0, 8);
-    while (this.players.has(id));
+    // Never used again, or a message still on its way about somebody who left could be taken for a new player's. It is
+    // not a secret either: what a player may do depends on its socket.
+    const id = `p${++this.#lastPlayer}`;
     const at: Point = { x: world.x + Math.random() * world.w, y: world.y + Math.random() * world.h };
     const player: Player = { state: { id, name, ...at, dx: 0, dy: 0, score: 0 }, shard: null };
     this.players.set(id, player);
@@ -198,7 +198,7 @@ export class World {
       // Once dropped, a shard has no say any more, even if its messages were already on their way.
       if (!this.#isCurrent(link)) return;
       try {
-        this.#onMessage(link, parseShardMessage(String(data)));
+        this.#onMessage(link, parseShardMessage(String(data), this.#options.world));
       } catch (error) {
         // One broken shard must not take the whole world down with it.
         this.#drop(link, `sent something invalid: ${String(error)}`);
@@ -210,12 +210,12 @@ export class World {
   }
 
   #onMessage(link: Link, msg: FromShard): void {
+    if (msg.t !== 'drained' && msg.orbs?.length) this.#hasOrbs = true;
     switch (msg.t) {
       case 'snapshot':
         link.lastSeen = performance.now();
         link.tickMs = msg.tickMs;
         if (msg.orbs) link.orbs = msg.orbs;
-        if (msg.orbs?.length) this.#hasOrbs = true;
         for (const seen of msg.players) this.#update(link, seen);
         break;
       case 'handoff': {

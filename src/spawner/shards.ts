@@ -20,8 +20,8 @@ export class ShardContainers {
   #options: ShardContainersOptions;
   #creating = new Map<string, Promise<string>>();
   #stopping = false;
-  /** Resolved once: a tag that is built again must not mix two versions in one running world. */
-  #imageId: string | null = null;
+  /** Looked up once: a tag that is built again must not mix two versions in one running world. */
+  #imageId: Promise<string> | null = null;
 
   constructor(options: ShardContainersOptions) {
     this.#options = options;
@@ -55,18 +55,20 @@ export class ShardContainers {
 
   /**
    * Refuses new containers from now on and removes the existing ones, trying again for `patienceMs`. The last try may
-   * take 60 s more: 40 for a create in progress (image, create, start, remove) and 20 to list and remove, at 10 s each.
-   * `stop_grace_period` in compose.yaml covers both.
+   * take 20 s more, to list and to remove. `stop_grace_period` in compose.yaml covers both.
    */
-  async stop(patienceMs = 30_000): Promise<void> {
+  async stop(patienceMs = 60_000): Promise<void> {
     this.#stopping = true;
     const end = performance.now() + patienceMs;
     for (;;) {
+      const creating = Promise.allSettled(this.#creating.values());
+      await Promise.race([creating, sleep(Math.max(0, end - performance.now()), undefined, { ref: false })]);
       try {
-        await this.removeAll();
-        return;
+        await this.#removeAllWith();
+        if (!this.#creating.size) return;
+        throw new Error(`docker is still creating ${[...this.#creating.keys()].join(', ')}`);
       } catch (error) {
-        if (performance.now() > end) throw error;
+        if (performance.now() >= end) throw error;
         await sleep(500);
       }
     }
@@ -92,9 +94,12 @@ export class ShardContainers {
   async #create(id: string, token: string): Promise<string> {
     const { docker, image, network, gatewayUrl, project } = this.#options;
     const name = `${project}-shard-${id}`;
-    this.#imageId ??= await docker.imageId(image);
+    this.#imageId ??= docker.imageId(image).catch((error: unknown) => {
+      this.#imageId = null;
+      throw error;
+    });
     const container = await docker.create(name, {
-      Image: this.#imageId,
+      Image: await this.#imageId,
       Cmd: ['node', 'src/shard/main.ts'],
       Env: [`SHARD_ID=${id}`, `SHARD_TOKEN=${token}`, `GATEWAY_URL=${gatewayUrl}`],
       User: 'node',

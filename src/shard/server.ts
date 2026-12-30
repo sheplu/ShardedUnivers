@@ -41,9 +41,10 @@ export function runShard({ url, id, token, onClose }: ShardOptions): ShardHandle
     if (!sim || ws.readyState !== WebSocket.OPEN) return;
     const strays = sim.tick(Math.min((now - lastTick) / 1000, 0.25));
     lastTick = now;
-    if (strays.players.length) send({ t: 'handoff', ...strays });
     const players: PlayerState[] = [...sim.players.values()].map((p) => ({ ...p, x: round(p.x), y: round(p.y) }));
     send({ t: 'snapshot', players, orbs: sim.takeOrbs(), tickMs: round(performance.now() - now) });
+    // Last, so an orb is off the map before somebody who leaves with its point can be seen elsewhere.
+    if (strays.players.length) send({ t: 'handoff', ...strays });
   };
   const timer = setInterval(tick, TICK_MS);
 

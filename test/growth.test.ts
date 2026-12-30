@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { type AddressInfo } from 'node:net';
 import { type TestContext, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { WebSocket } from 'ws';
-import { type FromPlayer, type ToPlayer, WORLD_FULL } from '../src/common/protocol.ts';
+import { WebSocket, WebSocketServer } from 'ws';
+import { type FromPlayer, type FromShard, type Status, type ToPlayer, type ToShard, WORLD_FULL } from '../src/common/protocol.ts';
 import { type Gateway, startGateway } from '../src/gateway/server.ts';
 import { type ShardHandle, runShard } from '../src/shard/server.ts';
 
@@ -282,4 +284,39 @@ test('the bot controls validate what they get', async (t) => {
     assert.equal(await post(bad), 400, bad.slice(0, 40));
   }
   assert.equal(await post('{"count":1,"gather":false}', 'text/plain'), 415);
+});
+
+test('every bot order gets a higher number, and no more bots than players are allowed', async (t) => {
+  const stack = await startStack(t, 7);
+  const base = `http://127.0.0.1:${stack.gateway.playerPort}/api`;
+  const order = async (count: number): Promise<{ status: number; revision?: number }> => {
+    const res = await fetch(`${base}/bots`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ count, gather: false }) });
+    return { ...((await res.json()) as object), status: res.status };
+  };
+  const [first, second] = [await order(3), await order(7)];
+  assert.ok(second.revision! > first.revision!);
+  assert.equal((await order(8)).status, 400);
+  const { bots } = (await (await fetch(`${base}/status`)).json()) as Status;
+  assert.deepEqual(bots, { revision: second.revision, count: 7, gather: null, max: 7 });
+});
+
+test('a point is off the map before the player who took it shows up elsewhere', async (t) => {
+  // One shard on its own: this test plays the gateway.
+  const server = new WebSocketServer({ port: 0 });
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const shard = runShard({ url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}`, id: 's1', token: 'x', onClose: () => {} });
+  t.after(() => shard.ws.terminate());
+  const [ws] = (await once(server, 'connection')) as [WebSocket];
+  const heard: FromShard[] = [];
+  ws.on('message', (data) => heard.push(JSON.parse(String(data)) as FromShard));
+  const say = (msg: ToShard): void => ws.send(JSON.stringify(msg));
+  say({ t: 'init', world: { x: 0, y: 0, w: 1000, h: 1000 }, orbDensity: 0 });
+  say({ t: 'resize', rect: { x: 0, y: 0, w: 500, h: 1000 }, fillOrbs: false });
+  say({ t: 'adopt', players: [{ id: 'p', name: 'P', x: 499.99, y: 5, dx: 1, dy: 0, score: 0 }], orbs: [{ id: 'o', x: 499, y: 5 }] });
+  await until(() => heard.some((m) => m.t === 'handoff'), 'the player crosses', 5_000);
+  const at = heard.findIndex((m) => m.t === 'handoff');
+  const [before, handoff] = [heard[at - 1]!, heard[at]!];
+  assert.ok(handoff.t === 'handoff' && handoff.players[0]!.score === 1);
+  assert.deepEqual(before.t === 'snapshot' && before.orbs, []);
 });

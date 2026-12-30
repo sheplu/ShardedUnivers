@@ -1,7 +1,7 @@
 import { WebSocket } from 'ws';
 import { envString } from '../common/config.ts';
 import { type Point, type Rect } from '../common/geometry.ts';
-import { type BotOrders, type FromPlayer, type ToPlayer } from '../common/protocol.ts';
+import { type BotOrders, type FromPlayer, type ToPlayer, WORLD_FULL } from '../common/protocol.ts';
 
 /** How far around the gathering point each bot picks its own spot. A crowd on one exact point could not be split. */
 const GATHER_RADIUS = 400;
@@ -12,9 +12,12 @@ const JOINS_PER_POLL = 15;
 const POLL_MS = 250;
 /** Updates come many times per second. A bot that hears nothing for this long is not in the world, whatever its socket says. */
 const SILENCE_MS = 10_000;
+/** How long to wait before asking again when the world is full. */
+const FULL_MS = 5_000;
 
 const gatewayUrl = envString('GATEWAY_URL');
-let orders: BotOrders = { count: 0, gather: null };
+let orders: BotOrders = { revision: 0, count: 0, gather: null };
+let joinAgainAt = 0;
 
 /** A simulated person: a real player socket, using only what a real player receives. */
 class Bot {
@@ -36,7 +39,10 @@ class Bot {
     this.ws.on('open', () => this.#send({ t: 'join', name }));
     this.ws.on('message', (data) => this.#onMessage(JSON.parse(String(data)) as ToPlayer));
     this.ws.on('error', () => this.ws.terminate());
-    this.ws.on('close', () => bots.delete(this));
+    this.ws.on('close', (code) => {
+      bots.delete(this);
+      if (code === WORLD_FULL) joinAgainAt = performance.now() + FULL_MS;
+    });
   }
 
   #send(msg: FromPlayer): void {
@@ -94,7 +100,8 @@ async function poll(): Promise<void> {
     // The gateway is starting or restarting: keep the last orders and try again.
   }
   for (const bot of bots) if (performance.now() - bot.heardAt > SILENCE_MS) bot.ws.terminate();
-  for (let i = 0; i < JOINS_PER_POLL && bots.size < orders.count; i++) bots.add(new Bot(`bot-${++named}`));
+  const joins = performance.now() < joinAgainAt ? 0 : JOINS_PER_POLL;
+  for (let i = 0; i < joins && bots.size < orders.count; i++) bots.add(new Bot(`bot-${++named}`));
   for (const bot of [...bots].slice(orders.count)) bot.ws.terminate();
   setTimeout(() => void poll(), POLL_MS);
 }

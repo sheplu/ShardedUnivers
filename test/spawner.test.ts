@@ -9,7 +9,7 @@ import { Docker } from '../src/spawner/docker.ts';
 import { ShardContainers } from '../src/spawner/shards.ts';
 
 /** A Docker Engine that only remembers containers, listening on a real unix socket. */
-async function fakeDocker(t: TestContext, { createMs = 0, startStatus = 204 } = {}) {
+async function fakeDocker(t: TestContext, { createMs = 0, startStatus = 204, imageMs = 0 } = {}) {
   /** Containers that Docker refuses to remove, and how often it still will. */
   const refusals = new Map<string, number>();
   const image = { id: 'sha256:first' };
@@ -32,8 +32,11 @@ async function fakeDocker(t: TestContext, { createMs = 0, startStatus = 204 } = 
       const labels = (JSON.parse(url.searchParams.get('filters')!).label as string[]).map((label) => label.split('=') as [string, string]);
       const matches = [...containers].filter(([, c]) => labels.every(([key, value]) => c.spec.Labels?.[key] === value));
       answer(200, matches.map(([Id, c]) => ({ Id, Names: [`/${c.name}`] })));
-    } else if (url.pathname === '/images/img/json') answer(200, { Id: image.id });
-    else if (req.method === 'POST') answer(startStatus, startStatus === 204 ? undefined : { message: 'no such network' });
+    } else if (url.pathname === '/images/img/json') {
+      const Id = image.id;
+      await sleep(imageMs);
+      answer(Id ? 200 : 404, Id ? { Id } : { message: 'no such image' });
+    } else if (req.method === 'POST') answer(startStatus, startStatus === 204 ? undefined : { message: 'no such network' });
     else {
       const found = [...containers].find(([key, c]) => key === id || c.name === id);
       const refuse = refusals.get(id) ?? 0;
@@ -122,6 +125,38 @@ test('an image that is built again is not mixed into a running world', async (t)
   image.id = 'sha256:second';
   await shards.create('s2', 'x');
   assert.deepEqual([...containers.values()].map((c) => c.spec.Image), ['sha256:first', 'sha256:first']);
+});
+
+test('two shards that start together get the same image, and a failed look-up is not remembered', async (t) => {
+  const { containers, shards, image } = await fakeDocker(t, { imageMs: 30 });
+  image.id = '';
+  await assert.rejects(shards.create('s1', 'x'), /no such image/);
+  image.id = 'sha256:first';
+  const both = [shards.create('s2', 'x')];
+  await sleep(10);
+  image.id = 'sha256:second';
+  both.push(shards.create('s3', 'x'));
+  await Promise.all(both);
+  assert.deepEqual([...containers.values()].map((c) => c.spec.Image), ['sha256:first', 'sha256:first']);
+});
+
+test('a create that takes very long is waited for, not forgotten', async (t) => {
+  const { containers, shards } = await fakeDocker(t, { createMs: 11_000 });
+  const creating = shards.create('s1', 'x');
+  await sleep(10);
+  await shards.remove('s1');
+  await creating;
+  assert.equal(containers.size, 0);
+});
+
+test('stopping says so when docker is still creating a container', async (t) => {
+  const { containers, shards } = await fakeDocker(t, { createMs: 300 });
+  const creating = shards.create('s1', 'x');
+  await sleep(10);
+  await assert.rejects(shards.stop(50), /still creating s1/);
+  await creating;
+  await shards.stop(50);
+  assert.equal(containers.size, 0);
 });
 
 test('a container that resists does not save the others, and stopping tries again', async (t) => {

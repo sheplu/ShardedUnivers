@@ -75,6 +75,8 @@ export interface Status {
 
 /** What the bots service should be doing. It polls the gateway for this. */
 export interface BotOrders {
+  /** Goes up with every order, to tell an old status from a new one. */
+  revision: number;
   count: number;
   /** Where to crowd together, or null to roam the whole map. */
   gather: Point | null;

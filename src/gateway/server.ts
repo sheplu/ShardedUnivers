@@ -94,7 +94,9 @@ export function parsePlayerMessage(data: RawData): FromPlayer | null {
 export async function startGateway(options: GatewayOptions): Promise<Gateway> {
   const world = new World(options);
   const clients = new Set<Client>();
-  const bots: BotOrders = { count: 0, gather: null };
+  const bots: BotOrders = { revision: 0, count: 0, gather: null };
+  // Bots are players too: more of them than fit would only knock on the door for ever.
+  const maxBots = Math.min(options.maxBots, options.maxPlayers);
   const files = new Map(Object.entries(FILES).map(([path, f]) => [path, { ...f, body: readFileSync(new URL(f.file, PUBLIC)) }]));
 
   const status = (): Status => ({
@@ -108,7 +110,7 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
       mergeAt: options.limits.mergeAt,
       maxShards: options.limits.maxShards,
     },
-    bots: { ...bots, max: options.maxBots },
+    bots: { ...bots, max: maxBots },
   });
 
   async function setBots(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -121,10 +123,11 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
       return sendJson(res, 400, { error: 'invalid JSON' });
     }
     const { count, gather } = body;
-    if (typeof count !== 'number' || !Number.isInteger(count) || count < 0 || count > options.maxBots) {
-      return sendJson(res, 400, { error: `count must be between 0 and ${options.maxBots}` });
+    if (typeof count !== 'number' || !Number.isInteger(count) || count < 0 || count > maxBots) {
+      return sendJson(res, 400, { error: `count must be between 0 and ${maxBots}` });
     }
     if (typeof gather !== 'boolean') return sendJson(res, 400, { error: 'gather must be true or false' });
+    bots.revision++;
     bots.count = count;
     if (!gather) bots.gather = null;
     else if (!bots.gather) {

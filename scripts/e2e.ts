@@ -30,8 +30,17 @@ const env = {
   MERGE_COOLDOWN_MS: '2000',
 };
 
+/** Aborted when the test is over, so that nothing it started runs into the clean-up. */
+const test = new AbortController();
+let cleaning = false;
+
 const run = promisify(execFile);
-const docker = async (...args: string[]): Promise<string> => (await run('docker', args, { env, maxBuffer: 1e8 })).stdout.trim();
+/** The first build may have to download the base image, everything else is far quicker than this. */
+const DOCKER_TIMEOUT_MS = 300_000;
+const docker = async (...args: string[]): Promise<string> => {
+  const options = { env, maxBuffer: 1e8, timeout: DOCKER_TIMEOUT_MS, ...(!cleaning && { signal: test.signal }) };
+  return (await run('docker', args, options)).stdout.trim();
+};
 const compose = (...args: string[]): Promise<string> => docker('compose', '-p', PROJECT, ...args);
 const lines = (text: string): string[] => text.split('\n').filter(Boolean);
 const shardContainers = async (): Promise<string[]> =>
@@ -85,6 +94,8 @@ class Visitor {
   id = '';
   /** Everybody this socket was last told about. */
   seen = new Map<string, { x: number; y: number; score: number }>();
+  /** How many times `seen` was replaced. */
+  states = 0;
   lost: string | null = null;
   readonly #ws = new WebSocket(`ws://127.0.0.1:${PORT}/play`);
   #leaving = false;
@@ -100,6 +111,7 @@ class Visitor {
       if (msg.t === 'joined') this.id = msg.id;
       if (msg.t !== 'state') return;
       this.seen = new Map(msg.players.map(([id, , x, y, score]) => [id, { x, y, score }]));
+      this.states++;
       this.onState();
     });
   }
@@ -208,16 +220,20 @@ async function main(): Promise<void> {
       const replaced = s.regions.every((r) => r.container !== victim) && s.events.some((e) => e.text.startsWith(`${busiest.shard} is gone`));
       return replaced && !(await shardContainers()).includes(victim) && (await consistent(BOTS + 1));
     });
-    const after = new Map([...before.keys()].map((id) => [id, watcher.seen.get(id)]));
-    for (const [id, { score }] of before) {
-      assert.ok(after.has(id) && after.get(id), `player ${id} is gone`);
-      assert.ok(after.get(id)!.score >= score - 1, `player ${id} had ${score} points, now ${after.get(id)!.score}`);
-    }
+    // What the watcher has now may be from before the replacement.
+    const { states } = watcher;
+    await until('the watcher is up to date', async () => watcher.states >= states + 2, 5);
+    const healed = watcher.seen;
     await until(`its ${before.size} players walk again`, async () =>
-      [...after].every(([id, from]) => {
-        const now = watcher.seen.get(id);
-        return now && Math.hypot(now.x - from!.x, now.y - from!.y) > 5;
+      [...before.keys()].every((id) => {
+        const [from, now] = [healed.get(id), watcher.seen.get(id)];
+        return from && now && Math.hypot(now.x - from.x, now.y - from.y) > 5;
       }), 10);
+    // Checked now, on positions that only the new server can have sent.
+    for (const [id, { score }] of before) {
+      const now = watcher.seen.get(id)?.score ?? -Infinity;
+      assert.ok(now >= score - 1, `player ${id} had ${score} points, now ${now}`);
+    }
   }
   me.check();
 
@@ -231,14 +247,21 @@ async function main(): Promise<void> {
   await until('growing again', async () => live(await status()) >= 2);
 }
 
+const interrupted = new Promise<never>((_, reject) => {
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.once(signal, () => reject(new Error(`stopped by ${signal}, cleaning up (again to leave everything running)`)));
+  }
+});
 let failed = false;
 try {
-  await main();
+  await Promise.race([main(), interrupted]);
 } catch (error) {
   failed = true;
   console.error(error);
-  console.error(await compose('logs', '--tail', '60').catch(String));
 }
+cleaning = true;
+test.abort();
+if (failed) console.error(await compose('logs', '--tail', '60').catch(String));
 // This project has its own image tag, so removing the image touches nothing else.
 await compose('down', '--volumes', '--rmi', 'all');
 const left = [...(await shardContainers()), ...lines(await docker('network', 'ls', '--filter', `name=${PROJECT}`, '--format', '{{.Name}}'))];

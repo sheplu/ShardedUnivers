@@ -8,8 +8,9 @@ export class Docker {
     this.#socketPath = socketPath;
   }
 
+  /** Waits as long as Docker needs: after giving up, the container could still appear and nobody would know. */
   async create(name: string, spec: object): Promise<string> {
-    const res = await this.#call('POST', `/containers/create?name=${encodeURIComponent(name)}`, spec);
+    const res = await this.#call('POST', `/containers/create?name=${encodeURIComponent(name)}`, spec, 0);
     if (res.status !== 201) throw new Error(`docker create ${name}: ${res.status} ${res.message}`);
     return (res.body as { Id: string }).Id;
   }
@@ -40,7 +41,7 @@ export class Docker {
     return (res.body as { Id: string }).Id;
   }
 
-  #call(method: string, path: string, body?: object): Promise<{ status: number; message: string; body: unknown }> {
+  #call(method: string, path: string, body?: object, timeout = 10_000): Promise<{ status: number; message: string; body: unknown }> {
     return new Promise((resolve, reject) => {
       const payload = body === undefined ? undefined : JSON.stringify(body);
       const req = http.request(
@@ -48,8 +49,7 @@ export class Docker {
           socketPath: this.#socketPath,
           method,
           path,
-          // The time the spawner needs to stop depends on this one, see `stop` in shards.ts.
-          timeout: 10_000,
+          timeout,
           headers: payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {},
         },
         (res) => {

@@ -25,6 +25,8 @@ function connect() {
   ws.onopen = () => {
     $('offline').hidden = true;
     states = [];
+    // A gateway that was restarted counts from zero again.
+    confirmed = 0;
     send({ t: 'watch' });
     if (myName) send({ t: 'join', name: myName });
   };
@@ -88,7 +90,8 @@ function onStatus(msg) {
   slider.max = msg.bots.max;
   // Round numbers are easier to pick, but every limit must be reachable.
   slider.step = msg.bots.max % 10 ? 1 : 10;
-  if (!wanted) {
+  // A status sent just before our order arrived must not undo it.
+  if (!wanted && msg.bots.revision >= confirmed) {
     slider.value = msg.bots.count;
     $('botCount').textContent = msg.bots.count;
     $('gather').checked = msg.bots.gather !== null;
@@ -135,6 +138,8 @@ function onStatus(msg) {
 
 /** What the user chose and the gateway has not confirmed yet. Until then the controls ignore what the gateway says. */
 let wanted = null;
+/** Number the gateway gave to our last order. */
+let confirmed = 0;
 let ordering = false;
 let orderTimer = 0;
 function chooseBots() {
@@ -154,8 +159,10 @@ async function orderBots() {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(order),
+        signal: AbortSignal.timeout(5000),
       });
-      if (!res.ok) console.warn('the gateway refused', order, await res.text());
+      if (res.ok) confirmed = (await res.json()).revision;
+      else console.warn('the gateway refused', order, await res.text());
     } catch {
       // Not reachable. The next status puts the controls back to what is really happening.
     }
@@ -359,8 +366,9 @@ function drawMain(view, following) {
 }
 
 function drawMinimap() {
-  const w = Math.min(220, canvas.clientWidth * 0.35);
-  const h = (w * world.h) / world.w;
+  const scale = Math.min(Math.min(220, canvas.clientWidth * 0.35) / world.w, (canvas.clientHeight * 0.4) / world.h);
+  const w = world.w * scale;
+  const h = world.h * scale;
   const box = { x: canvas.clientWidth - w - 16, y: 16, w, h };
   const view = fit(box, world);
   drawRegions(view);

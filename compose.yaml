@@ -2,7 +2,7 @@ name: shardedunivers
 
 x-service: &service
   # One tag per project, so another copy of this stack cannot change the image under a running one.
-  image: ${COMPOSE_PROJECT_NAME}:local
+  image: shardedunivers:local-${COMPOSE_PROJECT_NAME}
   init: true
   read_only: true
   cap_drop: [ALL]
@@ -43,7 +43,7 @@ services:
     stop_grace_period: 90s
     environment:
       PROJECT: ${COMPOSE_PROJECT_NAME}
-      SHARD_IMAGE: ${COMPOSE_PROJECT_NAME}:local
+      SHARD_IMAGE: shardedunivers:local-${COMPOSE_PROJECT_NAME}
       SHARD_NETWORK: ${COMPOSE_PROJECT_NAME}-world
       GATEWAY_URL: ws://gateway:7000
     volumes:

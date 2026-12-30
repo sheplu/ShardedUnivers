@@ -76,7 +76,7 @@ Environment variables for `docker compose up`:
 | `SPLIT_COOLDOWN_MS`, `MERGE_COOLDOWN_MS` | 2000, 6000 | How long a region is left alone after it changed |
 | `WORLD_WIDTH`, `WORLD_HEIGHT` | 3200, 2000 | Size of the map |
 | `ORB_DENSITY` | 60 | Dots per million square units. The gateway refuses to start with more than 10,000 on the map |
-| `MAX_PLAYERS`, `MAX_BOTS` | 1000, 400 | Limits |
+| `MAX_PLAYERS`, `MAX_BOTS` | 1000, 400 | Limits. Simulated players count as players |
 
 ## Development
 

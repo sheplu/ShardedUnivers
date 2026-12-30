@@ -359,6 +359,10 @@ test('a shard that sends garbage is replaced and nobody else is affected', async
     '{"t":"snapshot","tickMs":1,"players":[],"orbs":{}}',
     '{"t":"handoff","players":[null],"orbs":[]}',
     '{"t":"handoff","players":[]}',
+    '{"t":"snapshot","tickMs":1e999,"players":[]}',
+    '{"t":"snapshot","tickMs":1,"players":[],"orbs":[{"id":"o","x":1,"y":1},{"id":"o","x":2,"y":1}]}',
+    '{"t":"snapshot","tickMs":1,"players":[],"orbs":[{"id":"o","x":1000,"y":1}]}',
+    p('"id":"x","x":-1,"y":0,"score":0'),
     p('"id":"x","x":1e999,"y":0,"score":0'),
     p('"id":"x","x":1,"y":0'),
     p('"x":1,"y":0,"score":0'),
@@ -390,6 +394,17 @@ test('only the very first server creates orbs in bulk, even if it dies at once',
   assert.deepEqual(fills(s3), [false]);
   assert.deepEqual(given(s3), [orb('a', 100), orb('b', 900)]);
   assert.deepEqual(byId(s.world.orbs()), [orb('a', 100), orb('b', 900)]);
+});
+
+test('orbs first heard of in a handoff count as existing', async (t) => {
+  const s = setup(t);
+  const s1 = await s.shard('s1');
+  for (const x of [100, 200, 400, 600, 800, 900]) s.joinAt(x);
+  const s2 = await s.shard('s2');
+  s2.terminate();
+  s1.say(handoff([], [orb('b', 900)]));
+  const s3 = await s.shard('s3');
+  assert.deepEqual([fills(s3), given(s3)], [[false], [orb('b', 900)]]);
 });
 
 test('no orb is lost or doubled when a shard dies in the middle of a split', async (t) => {
@@ -446,12 +461,23 @@ test('a container that could not be removed is removed later', async (t) => {
   assert.deepEqual(s.removed, ['s1']);
 });
 
-test('two players never get the same id', (t) => {
-  const s = setup(t, { connectFirst: false });
-  const ids = ['aaaaaaaa-1', 'aaaaaaaa-2', 'aaaaaaaa-3', 'bbbbbbbb-1'];
-  t.mock.method(crypto, 'randomUUID', () => ids.shift()!);
-  assert.deepEqual([s.joinAt(1), s.joinAt(2)], ['aaaaaaaa', 'bbbbbbbb']);
-  assert.equal(s.world.players.size, 2);
+test('a late message about somebody who left cannot hit a new player', async (t) => {
+  const s = setup(t);
+  const { s1, s2, left } = await twoShards(s);
+  const gone = left[0]!;
+  const inFlight = handoff([state(s, gone, { x: 501, score: 9 })]);
+  s.world.leave(gone);
+  const fresh = Array.from({ length: 1_000 }, () => {
+    const id = s.world.join('P');
+    s.world.leave(id);
+    return id;
+  });
+  const next = s.joinAt(100);
+  const adoptions = s2.ids().length;
+  s1.say(inFlight);
+  assert.equal(new Set([...left, ...fresh, next]).size, left.length + 1_001, 'no id is used twice');
+  assert.equal(s.world.players.get(next)!.shard, 's1');
+  assert.equal(s2.ids().length, adoptions);
 });
 
 test('refuses a shard nobody asked for or with a wrong token', async (t) => {
