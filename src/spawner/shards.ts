@@ -54,20 +54,24 @@ export class ShardContainers {
   }
 
   /**
-   * Refuses new containers from now on and removes the existing ones, trying again for `patienceMs`. The last try may
-   * take 20 s more, to list and to remove. `stop_grace_period` in compose.yaml covers both.
+   * Refuses new containers from now on and removes the existing ones, trying again for `patienceMs`. After that there
+   * can be two more tries of 20 s each, to list and to remove. `stop_grace_period` in compose.yaml covers it all.
    */
-  async stop(patienceMs = 60_000): Promise<void> {
+  async stop(patienceMs = 45_000): Promise<void> {
     this.#stopping = true;
     const end = performance.now() + patienceMs;
     for (;;) {
-      const creating = Promise.allSettled(this.#creating.values());
-      await Promise.race([creating, sleep(Math.max(0, end - performance.now()), undefined, { ref: false })]);
+      const created = Promise.allSettled(this.#creating.values());
+      await Promise.race([created, sleep(Math.max(0, end - performance.now()), undefined, { ref: false })]);
+      // Read before the containers are listed: one that is finished after that is not in the list.
+      const creating = [...this.#creating.keys()];
       try {
         await this.#removeAllWith();
-        if (!this.#creating.size) return;
-        throw new Error(`docker is still creating ${[...this.#creating.keys()].join(', ')}`);
+        if (!creating.length) return;
+        throw new Error(`docker is still creating ${creating.join(', ')}`);
       } catch (error) {
+        const justCreated = creating.length > 0 && !this.#creating.size;
+        if (justCreated) continue;
         if (performance.now() >= end) throw error;
         await sleep(500);
       }

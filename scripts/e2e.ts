@@ -1,7 +1,7 @@
 /** Runs the real compose stack under its own project name and checks it from the outside. Needs Docker. */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { setTimeout as sleep } from 'node:timers/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
 import { contains } from '../src/common/geometry.ts';
@@ -33,6 +33,8 @@ const env = {
 /** Aborted when the test is over, so that nothing it started runs into the clean-up. */
 const test = new AbortController();
 let cleaning = false;
+const sleep = (ms: number): Promise<void> => delay(ms, undefined, { signal: test.signal });
+const timeLimit = (ms: number): AbortSignal => AbortSignal.any([test.signal, AbortSignal.timeout(ms)]);
 
 const run = promisify(execFile);
 /** The first build may have to download the base image, everything else is far quicker than this. */
@@ -46,7 +48,7 @@ const lines = (text: string): string[] => text.split('\n').filter(Boolean);
 const shardContainers = async (): Promise<string[]> =>
   lines(await docker('ps', '-a', '--filter', `label=shardedunivers.project=${PROJECT}`, '--format', '{{.Names}}'));
 
-const status = async (): Promise<Status> => (await fetch(`${URL_BASE}/api/status`, { signal: AbortSignal.timeout(3_000) })).json() as Promise<Status>;
+const status = async (): Promise<Status> => (await fetch(`${URL_BASE}/api/status`, { signal: timeLimit(3_000) })).json() as Promise<Status>;
 const live = (s: Status): number => (s.regions.every((r) => r.live) ? s.regions.length : 0);
 /** Most regions should be where most people are: count those that reach within 400 units of the gathering point. */
 const regionsNearCrowd = (s: Status): number => {
@@ -77,6 +79,7 @@ async function bots(count: number, gather: boolean): Promise<void> {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ count, gather }),
+    signal: timeLimit(3_000),
   });
   assert.equal(res.status, 200);
 }
@@ -253,14 +256,17 @@ const interrupted = new Promise<never>((_, reject) => {
   }
 });
 let failed = false;
+const testing = main();
 try {
-  await Promise.race([main(), interrupted]);
+  await Promise.race([testing, interrupted]);
 } catch (error) {
   failed = true;
   console.error(error);
 }
-cleaning = true;
+// Everything the test waits for ends now, so it cannot do anything more once the clean-up has begun.
 test.abort();
+await testing.catch(() => {});
+cleaning = true;
 if (failed) console.error(await compose('logs', '--tail', '60').catch(String));
 // This project has its own image tag, so removing the image touches nothing else.
 await compose('down', '--volumes', '--rmi', 'all');

@@ -88,8 +88,6 @@ function onStatus(msg) {
 
   const slider = $('bots');
   slider.max = msg.bots.max;
-  // Round numbers are easier to pick, but every limit must be reachable.
-  slider.step = msg.bots.max % 10 ? 1 : 10;
   // A status sent just before our order arrived must not undo it.
   if (!wanted && msg.bots.revision >= confirmed) {
     slider.value = msg.bots.count;

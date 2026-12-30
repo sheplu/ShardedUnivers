@@ -407,6 +407,17 @@ test('orbs first heard of in a handoff count as existing', async (t) => {
   assert.deepEqual([fills(s3), given(s3)], [[false], [orb('b', 900)]]);
 });
 
+test('a half that is replaced before the first orbs are heard of is not filled a second time', async (t) => {
+  const s = setup(t);
+  const s1 = await s.shard('s1');
+  for (const x of [100, 200, 400, 600, 800, 900]) s.joinAt(x);
+  const s2 = await s.shard('s2');
+  s2.terminate();
+  const s3 = await s.shard('s3');
+  s1.say(handoff([], [orb('b', 900)]));
+  assert.deepEqual([fills(s1)[0], fills(s3), given(s3)], [true, [false], [orb('b', 900)]]);
+});
+
 test('no orb is lost or doubled when a shard dies in the middle of a split', async (t) => {
   const all = [orb('a', 100), orb('b', 900)];
   for (const victim of ['old', 'new'] as const) {

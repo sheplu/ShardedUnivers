@@ -72,8 +72,8 @@ export class World {
   #links = new Map<string, Link>();
   /** Orbs in regions that have no server right now. They wait here like the players do in their table. */
   #waitingOrbs: Orb[] = [];
-  /** Whether the first orbs exist. After that they are only moved around and refilled, never created in bulk. */
-  #hasOrbs = false;
+  /** Whether the map got its first orbs. After that they are only moved around and refilled, never created in bulk. */
+  #filled = false;
   #waiting = new Map<string, { token: string; connected: (link: Link) => void }>();
   #recovering = new Set<Leaf>();
   /** Shard a second container is being started for. */
@@ -210,7 +210,7 @@ export class World {
   }
 
   #onMessage(link: Link, msg: FromShard): void {
-    if (msg.t !== 'drained' && msg.orbs?.length) this.#hasOrbs = true;
+    if (msg.t !== 'drained' && msg.orbs?.length) this.#filled = true;
     switch (msg.t) {
       case 'snapshot':
         link.lastSeen = performance.now();
@@ -313,7 +313,7 @@ export class World {
       const link = await this.#startShard();
       leaf.shard = link.id;
       leaf.changedAt = performance.now();
-      this.#send(link.id, { t: 'resize', rect: leaf.rect, fillOrbs: !this.#hasOrbs });
+      this.#send(link.id, { t: 'resize', rect: leaf.rect, fillOrbs: !this.#filled });
       const orbs = this.#waitingOrbs;
       this.#waitingOrbs = [];
       this.#assign([...this.players.values()].filter((player) => player.shard === null), orbs);
@@ -343,6 +343,8 @@ export class World {
         return;
       }
       const [first, second] = this.#tree.split(leaf, cut, old.id, link.id, performance.now());
+      // Even if the old shard has not said so yet.
+      this.#filled = true;
       this.#send(link.id, { t: 'resize', rect: second.rect, fillOrbs: false });
       this.#send(old.id, { t: 'resize', rect: first.rect, fillOrbs: false });
       const took = Math.round(performance.now() - startedAt);

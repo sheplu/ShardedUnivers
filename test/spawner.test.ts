@@ -9,10 +9,11 @@ import { Docker } from '../src/spawner/docker.ts';
 import { ShardContainers } from '../src/spawner/shards.ts';
 
 /** A Docker Engine that only remembers containers, listening on a real unix socket. */
-async function fakeDocker(t: TestContext, { createMs = 0, startStatus = 204, imageMs = 0 } = {}) {
+async function fakeDocker(t: TestContext, { createMs = 0, startStatus = 204, imageMs = 0, removeMs = 0 } = {}) {
   /** Containers that Docker refuses to remove, and how often it still will. */
   const refusals = new Map<string, number>();
-  const image = { id: 'sha256:first' };
+  /** `asked` counts the look-ups that were answered with `id` as it was then. */
+  const image = { id: 'sha256:first', asked: 0 };
   const dir = await mkdtemp(join(tmpdir(), 'spawner-'));
   const containers = new Map<string, { name: string; spec: Record<string, any> }>();
   let created = 0;
@@ -34,10 +35,12 @@ async function fakeDocker(t: TestContext, { createMs = 0, startStatus = 204, ima
       answer(200, matches.map(([Id, c]) => ({ Id, Names: [`/${c.name}`] })));
     } else if (url.pathname === '/images/img/json') {
       const Id = image.id;
+      image.asked++;
       await sleep(imageMs);
       answer(Id ? 200 : 404, Id ? { Id } : { message: 'no such image' });
     } else if (req.method === 'POST') answer(startStatus, startStatus === 204 ? undefined : { message: 'no such network' });
     else {
+      await sleep(removeMs);
       const found = [...containers].find(([key, c]) => key === id || c.name === id);
       const refuse = refusals.get(id) ?? 0;
       if (refuse) {
@@ -132,8 +135,9 @@ test('two shards that start together get the same image, and a failed look-up is
   image.id = '';
   await assert.rejects(shards.create('s1', 'x'), /no such image/);
   image.id = 'sha256:first';
+  image.asked = 0;
   const both = [shards.create('s2', 'x')];
-  await sleep(10);
+  while (!image.asked) await sleep(1);
   image.id = 'sha256:second';
   both.push(shards.create('s3', 'x'));
   await Promise.all(both);
@@ -177,4 +181,15 @@ test('stopping gives up in the end, and says so', async (t) => {
   refusals.set('c1', 100);
   await assert.rejects(shards.stop(0), /busy/);
   assert.equal(containers.size, 1);
+});
+
+test('a container that is finished while others are being removed is removed too', async (t) => {
+  const { containers, shards } = await fakeDocker(t, { createMs: 200, removeMs: 400 });
+  containers.set('old', { name: 'demo-shard-s7', spec: { Labels: { 'shardedunivers.project': 'demo' } } });
+  const creating = shards.create('s1', 'x');
+  await sleep(10);
+  // Gives up waiting for the create at 50 ms, lists only the old one, and is still removing it at 200 ms.
+  await shards.stop(50);
+  await creating;
+  assert.deepEqual([...containers.keys()], []);
 });
