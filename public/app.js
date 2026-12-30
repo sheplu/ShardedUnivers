@@ -4,6 +4,8 @@ const ctx = canvas.getContext('2d');
 
 /** Positions arrive 10 times per second. Drawing slightly in the past lets us move smoothly between two of them. */
 const RENDER_DELAY_MS = 130;
+/** Close code of the gateway when there is no room for another player. */
+const WORLD_FULL = 4003;
 /** Height of the world shown while following your own player. */
 const FOLLOW_HEIGHT = 640;
 
@@ -33,9 +35,15 @@ function connect() {
     else if (msg.t === 'state') onState(msg);
     else if (msg.t === 'status') onStatus(msg);
   };
-  ws.onclose = () => {
-    $('offline').hidden = false;
+  ws.onclose = (event) => {
+    if (event.code === WORLD_FULL) {
+      // Go back to watching instead of asking again and again.
+      myName = null;
+      $('full').hidden = false;
+    } else $('offline').hidden = false;
     myId = null;
+    $('join').hidden = myName !== null;
+    $('hint').hidden = true;
     setTimeout(connect, 1000);
   };
 }
@@ -225,6 +233,7 @@ $('zoom').addEventListener('click', () => {
 $('join').addEventListener('submit', (event) => {
   event.preventDefault();
   myName = $('name').value.trim() || 'Anonymous';
+  $('full').hidden = true;
   send({ t: 'join', name: myName });
 });
 

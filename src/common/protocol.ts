@@ -37,6 +37,9 @@ export type FromShard =
 
 /* ---- player <-> gateway ---- */
 
+/** Close code for a player who tries to join when there is no room. */
+export const WORLD_FULL = 4003;
+
 export type FromPlayer =
   | { t: 'join'; name: string }
   | { t: 'input'; dx: number; dy: number }

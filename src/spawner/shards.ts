@@ -1,3 +1,4 @@
+import { BadRequest } from '../common/http.ts';
 import { type Docker } from './docker.ts';
 
 export interface ShardContainersOptions {
@@ -11,8 +12,6 @@ export interface ShardContainersOptions {
 
 const LABEL = 'shardedunivers.project';
 const VALID_ID = /^s\d{1,6}$/;
-
-export class BadRequest extends Error {}
 
 /** Creates and removes shard containers. Callers choose an id and nothing else about the container. */
 export class ShardContainers {

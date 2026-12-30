@@ -69,7 +69,11 @@ test('fills a region at once only when asked, then refills slowly', () => {
   const s = new Sim({ world: WORLD, orbDensity: 50, id: 's1' });
   s.resize(WORLD, true);
   assert.equal(s.orbs.size, 50);
-  const fresh = sim(WORLD, 50);
-  for (let i = 0; i < 20; i++) fresh.tick(0.05);
-  assert.ok(fresh.orbs.size > 0 && fresh.orbs.size < 20, `${fresh.orbs.size} orbs after one second`);
+  // One chance in four per tick: a random value just below 0.25 always adds an orb, one just above never does.
+  for (const [value, orbs] of [[0.24, 20], [0.26, 0]] as const) {
+    const fresh = new Sim({ world: WORLD, orbDensity: 50, id: 's1', random: () => value });
+    fresh.resize(WORLD);
+    for (let i = 0; i < 20; i++) fresh.tick(0.05);
+    assert.equal(fresh.orbs.size, orbs);
+  }
 });

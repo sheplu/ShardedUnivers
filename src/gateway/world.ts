@@ -183,7 +183,13 @@ export class World {
     this.#links.set(id, link);
     ws.on('message', (data) => {
       // Once dropped, a shard has no say any more, even if its messages were already on their way.
-      if (this.#isCurrent(link)) this.#onMessage(link, JSON.parse(String(data)) as FromShard);
+      if (!this.#isCurrent(link)) return;
+      try {
+        this.#onMessage(link, JSON.parse(String(data)) as FromShard);
+      } catch (error) {
+        // One broken shard must not take the whole world down with it.
+        this.#drop(link, `sent something invalid: ${String(error)}`);
+      }
     });
     ws.on('close', () => this.#drop(link, 'connection lost'));
     this.#send(id, { t: 'init', world: this.#options.world, orbDensity: this.#options.orbDensity });
@@ -351,6 +357,8 @@ export class World {
     const connected = new Promise<Link>((resolve) => this.#waiting.set(id, { token, connected: resolve }));
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error(`${id} did not connect in time`)), this.#options.spawnTimeoutMs);
+      // Not a reason to keep a stopped gateway running.
+      timer.unref();
     });
     try {
       const [link, container] = await Promise.race([

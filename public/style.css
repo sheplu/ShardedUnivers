@@ -30,7 +30,7 @@ main { position: relative; min-height: 0; }
   border: 1px solid var(--line);
   border-radius: 8px;
 }
-#join { bottom: 20px; display: flex; gap: 8px; }
+#join { bottom: 20px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; }
 #hint { bottom: 20px; color: var(--dim); display: flex; gap: 12px; align-items: center; white-space: nowrap; }
 #hint button { background: var(--line); color: var(--text); }
 #offline { top: 20px; border-color: var(--accent); }

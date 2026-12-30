@@ -22,7 +22,8 @@ Open <http://localhost:8080>, then:
 1. Move the **Simulated players** slider. The map splits, and `docker ps` shows a container per region.
 2. Tick **Gather them in one spot**. Servers concentrate around the crowd and empty regions merge.
 3. **Join the map** and walk across borders.
-4. Kill a server: `docker kill shardedunivers-shard-s1`. Its region is served again a second or two later.
+4. Kill any server in the list, for example `docker kill shardedunivers-shard-s1`. Its region is served again about a
+   second later, with the same players.
 5. Move the slider back to 0: one server remains.
 
 `docker compose down` also removes the shard containers. If the spawner itself was killed, the next start cleans up.

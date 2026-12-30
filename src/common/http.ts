@@ -2,16 +2,24 @@ import { type IncomingMessage, type ServerResponse } from 'node:http';
 
 const MAX_BODY = 1024;
 
+/** The caller sent something wrong, as opposed to something failing here. */
+export class BadRequest extends Error {}
+
 export async function readJson(req: IncomingMessage): Promise<unknown> {
   let size = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req as AsyncIterable<Buffer>) {
     size += chunk.length;
-    if (size > MAX_BODY) throw new Error('request body too large');
+    if (size > MAX_BODY) throw new BadRequest('request body too large');
     chunks.push(chunk);
   }
-  const body: unknown = JSON.parse(Buffer.concat(chunks).toString());
-  if (typeof body !== 'object' || body === null) throw new Error('a JSON object is expected');
+  let body: unknown;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString());
+  } catch {
+    throw new BadRequest('invalid JSON');
+  }
+  if (typeof body !== 'object' || body === null) throw new BadRequest('a JSON object is expected');
   return body;
 }
 

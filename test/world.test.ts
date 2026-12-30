@@ -162,6 +162,16 @@ test('a split cuts the region in two, and the old shard is only told to resize',
   assert.deepEqual(s.world.regions().map((r) => [r.shard, r.players]), [['s1', 3], ['s2', 3]]);
 });
 
+test('orbs move to the shard that owns their position and never show twice', async (t) => {
+  const s = setup(t);
+  const { s1, s2 } = await twoShards(s);
+  const [here, there] = [{ id: 's1-1', x: 10, y: 10 }, { id: 's1-2', x: 510, y: 10 }];
+  s1.say({ t: 'snapshot', players: [], orbs: [here, there], tickMs: 0 });
+  s1.say(handoff([], [there]));
+  assert.deepEqual(s2.got.at(-1), { t: 'adopt', players: [], orbs: [there] });
+  assert.deepEqual(s.world.orbs(), [here, there]);
+});
+
 test('input sent while a player is between two shards is not lost', async (t) => {
   const s = setup(t);
   const { s1, s2, left } = await twoShards(s);
@@ -208,8 +218,11 @@ test('a silent shard is replaced, and what it says later is ignored', async (t) 
   assert.equal(s1.open, false);
   assert.ok(s.removed.includes('s1'));
   assert.deepEqual(s2.adopted().map((p) => [p.id, p.x, p.score]), [[id, 310, 5]]);
-  s1.say(handoff([state(s, id, { x: 900, score: 77 })]));
+  const heard = s2.got.length;
+  s1.say(handoff([state(s, id, { x: 900, score: 77 })], [{ id: 's1-1', x: 10, y: 10 }]));
   s1.say(snapshot([state(s, id, { x: 900, score: 77 })]));
+  assert.equal(s2.got.length, heard);
+  assert.deepEqual(s.world.orbs(), []);
   assert.equal(s.world.players.get(id)!.state.score, 5);
   assert.equal(s2.ids().length, 1);
 });
@@ -325,16 +338,34 @@ test('a split is called off when the crowd leaves in the meantime', async (t) =>
   assert.equal(s.world.regions().length, 1);
 });
 
+test('a shard that sends garbage is replaced and nobody else is affected', async (t) => {
+  for (const bad of ['not json', 'null', '{"t":"snapshot","tickMs":1}', '{"t":"handoff","players":[null],"orbs":[]}']) {
+    const s = setup(t);
+    const { s1, s2, left, right } = await twoShards(s);
+    s2.emit('message', bad);
+    assert.equal(s2.open, false, bad);
+    assert.equal(s1.open, true);
+    const s3 = await s.shard('s3');
+    assert.deepEqual(s3.ids(), right);
+    assert.ok(left.every((id) => s.world.players.get(id)!.shard === 's1'));
+  }
+});
+
 test('refuses a shard nobody asked for or with a wrong token', async (t) => {
-  const s = setup(t);
-  await s.shard('s1');
-  for (const [id, token] of [['s99', 'x'], ['s1', 'x'], ['', '']] as const) {
+  const s = setup(t, { connectFirst: false });
+  const intrude = (id: string, token: string): void => {
     const intruder = new PuppetShard(id);
     s.world.attachShard(intruder as unknown as WebSocket, id, token);
     assert.equal(intruder.open, false);
     assert.deepEqual(intruder.got, []);
-  }
-  assert.equal(s.shards.get('s1')!.open, true);
+  };
+  intrude('s1', 'wrong token for a shard we are waiting for');
+  s.connect('s1');
+  const s1 = await s.shard('s1');
+  intrude('s1', 'x');
+  intrude('s99', 'x');
+  intrude('', '');
+  assert.equal(s1.open, true);
 });
 
 test('refuses settings that would make regions flap or could never split', () => {

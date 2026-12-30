@@ -10,6 +10,7 @@ import {
   type PlayerView,
   type Status,
   type ToPlayer,
+  WORLD_FULL,
 } from '../common/protocol.ts';
 import { PLAYER_SPEED } from '../shard/sim.ts';
 import { World, type WorldOptions } from './world.ts';
@@ -152,7 +153,14 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
 
   /* ---- players ---- */
 
-  const players = new WebSocketServer({ server: playerServer, path: '/play', maxPayload: 1024, perMessageDeflate: false });
+  const players = new WebSocketServer({
+    server: playerServer,
+    path: '/play',
+    maxPayload: 1024,
+    perMessageDeflate: false,
+    // Browsers let any site open a WebSocket to localhost, but always say which site it was. Bots send no origin.
+    verifyClient: ({ origin, req }: { origin?: string; req: http.IncomingMessage }) => !origin || URL.parse(origin)?.host === req.headers.host,
+  });
   const send = (client: Client, msg: ToPlayer | string): void => {
     if (client.ws.readyState !== WebSocket.OPEN || client.ws.bufferedAmount > MAX_BUFFERED) return;
     client.ws.send(typeof msg === 'string' ? msg : JSON.stringify(msg), () => {});
@@ -175,7 +183,7 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
       else if (msg.t === 'input') {
         if (client.id) world.input(client.id, msg.dx, msg.dy);
       } else if (!client.id) {
-        if (world.players.size >= options.maxPlayers) return ws.close(4003, 'the world is full');
+        if (world.players.size >= options.maxPlayers) return ws.close(WORLD_FULL, 'the world is full');
         client.id = world.join(msg.name);
         send(client, { t: 'joined', id: client.id });
       }

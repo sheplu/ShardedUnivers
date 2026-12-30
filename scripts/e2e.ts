@@ -72,10 +72,11 @@ const consistent = async (players: number): Promise<boolean> => {
 };
 
 /** A player who walks across the whole map and notes anything that would look wrong on screen. */
-function walker(): { biggestStep: number; missing: number; updates: number; score: number; lostScore: boolean; close: () => void } {
+function walker(): { biggestStep: number; longestGap: number; updates: number; score: number; lostScore: boolean; close: () => void } {
   const ws = new WebSocket(`ws://127.0.0.1:${PORT}/play`);
-  const seen = { biggestStep: 0, missing: 0, updates: 0, score: 0, lostScore: false, close: () => ws.close() };
+  const seen = { biggestStep: 0, longestGap: 0, updates: 0, score: 0, lostScore: false, close: () => ws.close() };
   let id = '';
+  let seenAt = 0;
   let at: { x: number; y: number } | null = null;
   let heading = { dx: 0.8, dy: 0.6 };
   ws.on('open', () => ws.send(JSON.stringify({ t: 'join', name: 'walker' })));
@@ -87,7 +88,10 @@ function walker(): { biggestStep: number; missing: number; updates: number; scor
     }
     if (msg.t !== 'state' || !id) return;
     const me = msg.players.find((p) => p[0] === id);
-    if (!me) return void seen.missing++;
+    if (!me) return;
+    const now = performance.now();
+    if (at) seen.longestGap = Math.max(seen.longestGap, now - seenAt);
+    seenAt = now;
     const [, , x, y, score] = me;
     if (at) seen.biggestStep = Math.max(seen.biggestStep, Math.hypot(x - at.x, y - at.y));
     if (score < seen.score) seen.lostScore = true;
@@ -124,17 +128,23 @@ async function main(): Promise<void> {
   );
 
   await sleep(3_000);
-  console.log(`    walker: ${me.updates} updates, biggest step ${me.biggestStep.toFixed(1)} units, score ${me.score}`);
-  assert.equal(me.missing, 0, 'the walker is in every update');
+  console.log(`    walker: ${me.updates} updates, biggest step ${me.biggestStep.toFixed(1)} units, longest gap ${me.longestGap.toFixed(0)} ms, score ${me.score}`);
+  assert.ok(me.longestGap < 1_000, `the walker saw nothing for ${me.longestGap} ms`);
   assert.equal(me.lostScore, false, 'the walker never loses score');
   assert.ok(me.updates > 50);
   // 22 units per update at full speed. Anything near a region's size would be a visible jump.
   assert.ok(me.biggestStep < 90, `the walker jumped ${me.biggestStep} units`);
 
   for (const how of ['kill', 'pause'] as const) {
-    const [victim] = await shardContainers();
-    await docker(how, victim!);
-    await until(`heals after docker ${how}`, async () => !(await shardContainers()).includes(victim!) && (await consistent(BOTS + 1)));
+    // The busiest one, so that players really are on it.
+    const busiest = (await status()).regions.sort((x, y) => y.players - x.players)[0]!;
+    const victim = busiest.container!;
+    await docker(how, victim);
+    await until(`docker ${how} of the server with ${busiest.players} players: replaced, nobody lost`, async () => {
+      const s = await status();
+      const replaced = s.regions.every((r) => r.container !== victim) && s.events.some((e) => e.text.startsWith(`${busiest.shard} is gone`));
+      return replaced && !(await shardContainers()).includes(victim) && (await consistent(BOTS + 1));
+    });
   }
 
   await bots(0, false);

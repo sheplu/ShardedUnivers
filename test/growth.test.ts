@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { type TestContext, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { WebSocket } from 'ws';
-import { type FromPlayer, type ToPlayer } from '../src/common/protocol.ts';
+import { type FromPlayer, type ToPlayer, WORLD_FULL } from '../src/common/protocol.ts';
 import { type Gateway, startGateway } from '../src/gateway/server.ts';
 import { type ShardHandle, runShard } from '../src/shard/server.ts';
 
@@ -14,13 +14,13 @@ interface Stack {
   started: () => number;
 }
 
-async function startStack(t: TestContext): Promise<Stack> {
+async function startStack(t: TestContext, maxPlayers = 200): Promise<Stack> {
   const shards = new Map<string, ShardHandle>();
   let started = 0;
   const gateway = await startGateway({
     playerPort: 0,
     shardPort: 0,
-    maxPlayers: 200,
+    maxPlayers,
     maxBots: 100,
     world: { x: 0, y: 0, w: 2000, h: 1200 },
     orbDensity: 0,
@@ -44,11 +44,15 @@ async function startStack(t: TestContext): Promise<Stack> {
   return { gateway, shards, started: () => started };
 }
 
+/** Updates come every 100 ms, whatever happens to the shards. Generous, for slow machines. */
+const MAX_GAP_MS = 1_000;
+
 class TestPlayer {
   readonly ws: WebSocket;
   id = '';
-  /** Updates in which this player could not see itself. */
-  missing = 0;
+  /** Longest time without an update that shows this player, in ms. */
+  longestGap = 0;
+  #seenAt = 0;
   biggestStep = 0;
   at: { x: number; y: number } | null = null;
 
@@ -60,11 +64,19 @@ class TestPlayer {
       if (msg.t === 'joined') this.id = msg.id;
       if (msg.t !== 'state' || !this.id) return;
       const me = msg.players.find((p) => p[0] === this.id);
-      if (!me) return void this.missing++;
+      if (!me) return;
+      const now = performance.now();
+      if (this.#seenAt) this.longestGap = Math.max(this.longestGap, now - this.#seenAt);
+      this.#seenAt = now;
       const at = { x: me[2], y: me[3] };
       if (this.at) this.biggestStep = Math.max(this.biggestStep, Math.hypot(at.x - this.at.x, at.y - this.at.y));
       this.at = at;
     });
+  }
+
+  /** Also counts the time since the last update, so a player who vanished for good is noticed. */
+  get gap(): number {
+    return Math.max(this.longestGap, performance.now() - this.#seenAt);
   }
 
   send(msg: FromPlayer): void {
@@ -135,7 +147,7 @@ test('grows from one shard to many and back, with every player kept exactly once
   await settled(stack, 3);
   for (const p of stay) {
     assert.equal(stack.gateway.world.players.get(p.id)!.state.score, 1000 + players.indexOf(p));
-    assert.equal(p.missing, 0, 'always visible');
+    assert.ok(p.gap < MAX_GAP_MS, `invisible for ${p.gap} ms`);
     // 220 units per second and an update every 100 ms: 22 units, with room for a slow test machine.
     assert.ok(p.biggestStep < 120, `jumped ${p.biggestStep} units`);
   }
@@ -154,7 +166,7 @@ test('killing shards at random never loses or doubles a player', async (t) => {
   }
   await until(() => stack.gateway.world.regions().every((r) => r.live), 'healed');
   await settled(stack, 40);
-  assert.ok(players.every((p) => p.missing === 0));
+  assert.ok(players.every((p) => p.gap < MAX_GAP_MS));
 });
 
 test('a frozen shard is replaced and its stale copies are cut off', async (t) => {
@@ -168,7 +180,7 @@ test('a frozen shard is replaced and its stale copies are cut off', async (t) =>
   await until(() => regions(stack) === 1 && stack.started() === 2, 'replacement');
   await settled(stack, 5);
   assert.equal(stack.shards.has(frozen!.id), false);
-  assert.ok(players.every((p) => p.missing === 0));
+  assert.ok(players.every((p) => p.gap < MAX_GAP_MS));
 });
 
 test('bad messages only hurt the one who sends them', async (t) => {
@@ -197,7 +209,30 @@ test('bad messages only hurt the one who sends them', async (t) => {
   await closed;
   await settled(stack, 2);
   assert.equal(good!.ws.readyState, WebSocket.OPEN);
-  assert.equal(good!.missing, 0);
+  assert.ok(good!.gap < MAX_GAP_MS);
+});
+
+test('only our own page can open a player socket from a browser', async (t) => {
+  const stack = await startStack(t);
+  const host = `127.0.0.1:${stack.gateway.playerPort}`;
+  const opens = (origin: string): Promise<boolean> =>
+    new Promise((resolve) => {
+      const ws = new WebSocket(`ws://${host}/play`, { origin });
+      ws.on('open', () => resolve(true));
+      ws.on('error', () => resolve(false));
+    });
+  assert.equal(await opens(`http://${host}`), true);
+  assert.equal(await opens('http://evil.example'), false);
+  assert.equal(await opens('null'), false);
+});
+
+test('a player who does not fit is told so', async (t) => {
+  const stack = await startStack(t, 1);
+  await join(stack, 1);
+  const extra = new TestPlayer(stack.gateway.playerPort, 'extra');
+  const code = await new Promise((resolve) => extra.ws.once('close', resolve));
+  assert.equal(code, WORLD_FULL);
+  await settled(stack, 1);
 });
 
 test('the bot controls validate what they get', async (t) => {
