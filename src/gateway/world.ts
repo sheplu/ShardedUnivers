@@ -78,7 +78,7 @@ export class World {
 
   constructor(options: WorldOptions) {
     this.#options = {
-      spawnTimeoutMs: 15_000,
+      spawnTimeoutMs: 8_000,
       silenceMs: 3_000,
       drainTimeoutMs: 5_000,
       retryDelayMs: 2_000,

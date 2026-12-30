@@ -35,6 +35,8 @@ async function startStack(t: TestContext, maxPlayers = 200): Promise<Stack> {
       },
       remove: async (id) => shards.get(id)?.ws.terminate(),
     },
+    // A shard killed before it connects is only noticed by this timeout.
+    spawnTimeoutMs: 1_000,
     silenceMs: 1_000,
     reconcileMs: 20,
     retryDelayMs: 50,
@@ -137,7 +139,10 @@ test('grows from one shard to many and back, with every player kept exactly once
   await until(() => regions(stack) >= 6, 'at least 6 shards');
   await settled(stack, 60);
   // Scores live in the shards, so they prove that the state itself travels.
-  for (const { sim } of stack.shards.values()) for (const p of sim!.players.values()) p.score = 1000 + players.findIndex((q) => q.id === p.id);
+  for (const { sim } of stack.shards.values()) {
+    // A shard that has only just started has no simulation yet.
+    for (const p of sim?.players.values() ?? []) p.score = 1000 + players.findIndex((q) => q.id === p.id);
+  }
   await sleep(2_000);
   await settled(stack, 60);
 
