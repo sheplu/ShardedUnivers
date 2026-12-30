@@ -43,6 +43,33 @@ test('never makes a region smaller than the minimum and gives up on a crowd in o
   assert.equal(chooseCut(WORLD, [], 160), null);
 });
 
+test('separates two groups that each stand in one point', () => {
+  for (const [left, right] of [[22, 21], [21, 22], [21, 20], [30, 11]] as const) {
+    const players = [
+      ...Array.from({ length: left }, () => ({ x: 1000, y: 500 })),
+      ...Array.from({ length: right }, () => ({ x: 1600, y: 500 })),
+    ];
+    assert.deepEqual(chooseCut(WORLD, players, 160), { axis: 'x', at: 1300 }, `${left} and ${right}`);
+  }
+});
+
+test('no whole number would have been a better place to cut', () => {
+  const area: Rect = { x: 100, y: 0, w: 60, h: 10 };
+  for (let round = 0; round < 500; round++) {
+    // Few different positions, so that many players share one.
+    const spots = Array.from({ length: 1 + Math.floor(Math.random() * 6) }, () => area.x + Math.random() * area.w);
+    const players = Array.from({ length: 2 + Math.floor(Math.random() * 12) }, () => ({
+      x: spots[Math.floor(Math.random() * spots.length)]!,
+      y: 5,
+    }));
+    const best = Math.max(...Array.from({ length: 41 }, (_, i) => share(area, { axis: 'x', at: 110 + i }, players)));
+    const cut = chooseCut(area, players, 10);
+    const got = cut ? share(area, cut, players) : 0;
+    assert.ok(cut === null || (cut.at >= 110 && cut.at <= 150));
+    assert.equal(got, best < 0.1 ? 0 : best, JSON.stringify({ players, cut }));
+  }
+});
+
 function setup(counts: number[]): { tree: RegionTree; next: (now: number, dead?: string) => ReturnType<typeof nextAction> } {
   const tree = new RegionTree(WORLD, 0);
   tree.leaves()[0]!.shard = 's0';

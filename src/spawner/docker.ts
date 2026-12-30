@@ -25,14 +25,19 @@ export class Docker {
     if (![204, 404, 409].includes(res.status)) throw new Error(`docker remove: ${res.status} ${res.message}`);
   }
 
-  async list(label: string): Promise<{ id: string; name: string }[]> {
-    const filters = encodeURIComponent(JSON.stringify({ label: [label] }));
+  /** Ids of the containers that carry every one of these labels, running or not. */
+  async list(labels: string[]): Promise<string[]> {
+    const filters = encodeURIComponent(JSON.stringify({ label: labels }));
     const res = await this.#call('GET', `/containers/json?all=true&filters=${filters}`);
     if (res.status !== 200) throw new Error(`docker list: ${res.status} ${res.message}`);
-    return (res.body as { Id: string; Names: string[] }[]).map((c) => ({
-      id: c.Id,
-      name: (c.Names[0] ?? c.Id).replace(/^\//, ''),
-    }));
+    return (res.body as { Id: string }[]).map((container) => container.Id);
+  }
+
+  /** The exact image behind a tag at this moment. */
+  async imageId(tag: string): Promise<string> {
+    const res = await this.#call('GET', `/images/${encodeURIComponent(tag)}/json`);
+    if (res.status !== 200) throw new Error(`docker image ${tag}: ${res.status} ${res.message}`);
+    return (res.body as { Id: string }).Id;
   }
 
   #call(method: string, path: string, body?: object): Promise<{ status: number; message: string; body: unknown }> {
@@ -43,8 +48,8 @@ export class Docker {
           socketPath: this.#socketPath,
           method,
           path,
-          // Shorter than the spawner's stop_grace_period, so a stuck create cannot prevent the final clean-up.
-          timeout: 20_000,
+          // The time the spawner needs to stop depends on this one, see `stop` in shards.ts.
+          timeout: 10_000,
           headers: payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {},
         },
         (res) => {

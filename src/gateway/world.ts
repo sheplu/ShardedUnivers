@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { type WebSocket } from 'ws';
 import { type Point, type Rect } from '../common/geometry.ts';
 import {
@@ -11,6 +11,7 @@ import {
 } from '../common/protocol.ts';
 import { type Limits, chooseCut, nextAction } from './policy.ts';
 import { type Leaf, RegionTree } from './regions.ts';
+import { parseShardMessage } from './shard-message.ts';
 
 /** Starts and stops the processes that run shards. In production these are containers. */
 export interface Spawner {
@@ -54,6 +55,8 @@ interface Link {
 }
 
 const MAX_EVENTS = 40;
+/** One shard may have to hold and report them all, many times per second. */
+const MAX_ORBS = 10_000;
 
 /**
  * Owns the map: which shard serves which region, and which shard holds which player.
@@ -67,6 +70,10 @@ export class World {
   #options: Required<WorldOptions>;
   #tree: RegionTree;
   #links = new Map<string, Link>();
+  /** Orbs in regions that have no server right now. They wait here like the players do in their table. */
+  #waitingOrbs: Orb[] = [];
+  /** Whether the first orbs exist. After that they are only moved around and refilled, never created in bulk. */
+  #hasOrbs = false;
   #waiting = new Map<string, { token: string; connected: (link: Link) => void }>();
   #recovering = new Set<Leaf>();
   /** Shard a second container is being started for. */
@@ -86,9 +93,12 @@ export class World {
       log: () => {},
       ...options,
     };
-    const { world, limits } = this.#options;
+    const { world, limits, orbDensity } = this.#options;
     if (limits.mergeAt >= limits.splitAt) throw new Error('MERGE_AT must be lower than SPLIT_AT');
     if (Math.min(world.w, world.h) < limits.minRegion * 2) throw new Error('the world is too small for MIN_REGION');
+    if ((world.w * world.h * orbDensity) / 1e6 > MAX_ORBS) {
+      throw new Error(`this world would have more than ${MAX_ORBS} orbs: lower ORB_DENSITY, WORLD_WIDTH or WORLD_HEIGHT`);
+    }
     this.#tree = new RegionTree(world, performance.now());
   }
 
@@ -113,7 +123,10 @@ export class World {
 
   join(name: string): string {
     const { world } = this.#options;
-    const id = randomUUID().slice(0, 8);
+    // Short, because every update repeats it for every player.
+    let id: string;
+    do id = crypto.randomUUID().slice(0, 8);
+    while (this.players.has(id));
     const at: Point = { x: world.x + Math.random() * world.w, y: world.y + Math.random() * world.h };
     const player: Player = { state: { id, name, ...at, dx: 0, dy: 0, score: 0 }, shard: null };
     this.players.set(id, player);
@@ -140,7 +153,7 @@ export class World {
   /* ---- what clients can see ---- */
 
   orbs(): Orb[] {
-    return [...this.#links.values()].flatMap((link) => link.orbs);
+    return [...this.#links.values()].flatMap((link) => link.orbs).concat(this.#waitingOrbs);
   }
 
   regions(): RegionInfo[] {
@@ -185,7 +198,7 @@ export class World {
       // Once dropped, a shard has no say any more, even if its messages were already on their way.
       if (!this.#isCurrent(link)) return;
       try {
-        this.#onMessage(link, JSON.parse(String(data)) as FromShard);
+        this.#onMessage(link, parseShardMessage(String(data)));
       } catch (error) {
         // One broken shard must not take the whole world down with it.
         this.#drop(link, `sent something invalid: ${String(error)}`);
@@ -202,6 +215,7 @@ export class World {
         link.lastSeen = performance.now();
         link.tickMs = msg.tickMs;
         if (msg.orbs) link.orbs = msg.orbs;
+        if (msg.orbs?.length) this.#hasOrbs = true;
         for (const seen of msg.players) this.#update(link, seen);
         break;
       case 'handoff': {
@@ -227,7 +241,7 @@ export class World {
     return player;
   }
 
-  /** Gives players and orbs to whoever owns their position. Without a live owner, players wait in the table. */
+  /** Gives players and orbs to whoever owns their position. Without a live owner, they wait here. */
   #assign(players: Player[], orbs: readonly Orb[] = []): void {
     const parcels = new Map<Link, { players: PlayerState[]; orbs: Orb[] }>();
     const parcelFor = (at: Point): { players: PlayerState[]; orbs: Orb[] } | null => {
@@ -241,7 +255,7 @@ export class World {
       player.shard = this.#tree.find(player.state).shard;
       parcelFor(player.state)?.players.push(player.state);
     }
-    for (const orb of orbs) parcelFor(orb)?.orbs.push(orb);
+    for (const orb of orbs) (parcelFor(orb)?.orbs ?? this.#waitingOrbs).push(orb);
     for (const [link, parcel] of parcels) {
       // Show the orbs at their new home at once instead of blinking until its next snapshot.
       if (parcel.orbs.length) link.orbs = [...link.orbs, ...parcel.orbs];
@@ -260,8 +274,8 @@ export class World {
       leaf.shard = null;
       this.#log(`${link.id} is gone (${reason}), its region needs a new server`);
     }
-    this.#assign([...this.players.values()].filter((player) => player.shard === link.id));
-    this.#remove(link.id);
+    this.#assign([...this.players.values()].filter((player) => player.shard === link.id), link.orbs);
+    void this.#remove(link.id);
   }
 
   /* ---- topology ---- */
@@ -299,8 +313,10 @@ export class World {
       const link = await this.#startShard();
       leaf.shard = link.id;
       leaf.changedAt = performance.now();
-      this.#send(link.id, { t: 'resize', rect: leaf.rect, fillOrbs: true });
-      this.#assign([...this.players.values()].filter((player) => player.shard === null));
+      this.#send(link.id, { t: 'resize', rect: leaf.rect, fillOrbs: !this.#hasOrbs });
+      const orbs = this.#waitingOrbs;
+      this.#waitingOrbs = [];
+      this.#assign([...this.players.values()].filter((player) => player.shard === null), orbs);
       const whole = this.#tree.leaves().length === 1;
       this.#log(`${link.id} now serves ${whole ? 'the whole map' : 'the region that had no server'}`);
     } catch (error) {
@@ -352,7 +368,7 @@ export class World {
   /** Starts a shard and waits until it is connected. It serves nothing until it gets a region. */
   async #startShard(): Promise<Link> {
     const id = `s${++this.#lastShard}`;
-    const token = randomUUID();
+    const token = crypto.randomUUID();
     let timer: NodeJS.Timeout | undefined;
     const connected = new Promise<Link>((resolve) => this.#waiting.set(id, { token, connected: resolve }));
     const timeout = new Promise<never>((_, reject) => {
@@ -372,15 +388,24 @@ export class World {
       this.#waiting.delete(id);
       const link = this.#links.get(id);
       if (link) this.#drop(link, 'start failed');
-      else this.#remove(id);
+      else void this.#remove(id);
       throw error;
     } finally {
       clearTimeout(timer);
     }
   }
 
-  #remove(id: string): void {
-    this.#options.spawner.remove(id).catch((error: unknown) => this.#log(`could not remove ${id}: ${String(error)}`));
+  /** Tries until it works: a frozen container never stops by itself, even when nobody talks to it any more. */
+  async #remove(id: string): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.#options.spawner.remove(id);
+      } catch (error) {
+        if (attempt === 1) this.#log(`could not remove ${id} yet, trying again: ${String(error)}`);
+      }
+      await sleep(this.#options.retryDelayMs, undefined, { ref: false });
+      if (!this.#timer) return;
+    }
   }
 
   #failed(error: unknown): void {

@@ -100,6 +100,14 @@ async function until(done: () => boolean, what: string, ms = 15_000): Promise<vo
   assert.fail(`timed out waiting: ${what}`);
 }
 
+/** Why the other side closed a socket. Fails instead of waiting forever if it does not. */
+async function closeCode(ws: WebSocket): Promise<number> {
+  let code: number | null = null;
+  ws.once('close', (value) => (code = value));
+  await until(() => code !== null, 'the socket is closed', 5_000);
+  return code!;
+}
+
 /** Null when every player is simulated exactly once, by the shard the gateway believes in. */
 function mismatch({ gateway, shards }: Stack, expected: number): string | null {
   const seen = new Map<string, string[]>();
@@ -209,12 +217,34 @@ test('bad messages only hurt the one who sends them', async (t) => {
   assert.equal(joined.dx, 1);
 
   const big = await open();
-  const closed = new Promise((resolve) => big.once('close', resolve));
   big.send('x'.repeat(5_000));
-  await closed;
+  assert.equal(await closeCode(big), 1009);
   await settled(stack, 2);
   assert.equal(good!.ws.readyState, WebSocket.OPEN);
   assert.ok(good!.gap < MAX_GAP_MS);
+});
+
+test('a stranger on the shard port cannot do any harm', async (t) => {
+  const stack = await startStack(t);
+  const [good] = await join(stack, 1);
+  for (const target of ['//', '/', '/?id=s1&token=x', '/?id=s2', '//?id=%ff']) {
+    const ws = new WebSocket(`ws://127.0.0.1:${stack.gateway.shardPort}${target}`);
+    ws.on('error', () => {});
+    assert.equal(await closeCode(ws), 4001, target);
+  }
+  await settled(stack, 1);
+  assert.equal(good!.ws.readyState, WebSocket.OPEN);
+});
+
+test('a player whose connection is too slow for updates still learns that it joined', async (t) => {
+  const stack = await startStack(t);
+  t.mock.getter(WebSocket.prototype, 'bufferedAmount', () => 1e9);
+  const player = new TestPlayer(stack.gateway.playerPort, 'slow');
+  await until(() => player.id !== '', 'joined');
+  await sleep(300);
+  assert.equal(player.at, null, 'updates are skipped');
+  t.mock.restoreAll();
+  await until(() => player.at !== null, 'updates again');
 });
 
 test('only our own page can open a player socket from a browser', async (t) => {
@@ -235,8 +265,7 @@ test('a player who does not fit is told so', async (t) => {
   const stack = await startStack(t, 1);
   await join(stack, 1);
   const extra = new TestPlayer(stack.gateway.playerPort, 'extra');
-  const code = await new Promise((resolve) => extra.ws.once('close', resolve));
-  assert.equal(code, WORLD_FULL);
+  assert.equal(await closeCode(extra.ws), WORLD_FULL);
   await settled(stack, 1);
 });
 

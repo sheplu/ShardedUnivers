@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { BadRequest } from '../common/http.ts';
 import { type Docker } from './docker.ts';
 
@@ -10,7 +11,8 @@ export interface ShardContainersOptions {
   gatewayUrl: string;
 }
 
-const LABEL = 'shardedunivers.project';
+const PROJECT_LABEL = 'shardedunivers.project';
+const SHARD_LABEL = 'shardedunivers.shard';
 const VALID_ID = /^s\d{1,6}$/;
 
 /** Creates and removes shard containers. Callers choose an id and nothing else about the container. */
@@ -18,6 +20,8 @@ export class ShardContainers {
   #options: ShardContainersOptions;
   #creating = new Map<string, Promise<string>>();
   #stopping = false;
+  /** Resolved once: a tag that is built again must not mix two versions in one running world. */
+  #imageId: string | null = null;
 
   constructor(options: ShardContainersOptions) {
     this.#options = options;
@@ -40,41 +44,61 @@ export class ShardContainers {
     this.#check(id);
     // Removing before the create has finished would miss the container.
     await this.#creating.get(id)?.catch(() => {});
-    await this.#options.docker.remove(this.#name(id));
+    await this.#removeAllWith(`${SHARD_LABEL}=${id}`);
   }
 
   /** Removes every shard container of this project, including leftovers of a run that ended badly. */
   async removeAll(): Promise<number> {
     await Promise.allSettled(this.#creating.values());
-    const { docker, project } = this.#options;
-    const found = await docker.list(`${LABEL}=${project}`);
-    await Promise.all(found.map((container) => docker.remove(container.id)));
-    return found.length;
+    return this.#removeAllWith();
   }
 
-  /** Refuses new containers from now on and removes the existing ones. */
-  async stop(): Promise<void> {
+  /**
+   * Refuses new containers from now on and removes the existing ones, trying again for `patienceMs`. The last try may
+   * take 60 s more: 40 for a create in progress (image, create, start, remove) and 20 to list and remove, at 10 s each.
+   * `stop_grace_period` in compose.yaml covers both.
+   */
+  async stop(patienceMs = 30_000): Promise<void> {
     this.#stopping = true;
-    await this.removeAll();
+    const end = performance.now() + patienceMs;
+    for (;;) {
+      try {
+        await this.removeAll();
+        return;
+      } catch (error) {
+        if (performance.now() > end) throw error;
+        await sleep(500);
+      }
+    }
+  }
+
+  /**
+   * Finds containers by label, never by name: a container that is not ours may have taken the name we wanted.
+   * One that cannot be removed does not keep the others from being removed.
+   */
+  async #removeAllWith(...labels: string[]): Promise<number> {
+    const { docker, project } = this.#options;
+    const found = await docker.list([`${PROJECT_LABEL}=${project}`, ...labels]);
+    const results = await Promise.allSettled(found.map((container) => docker.remove(container)));
+    const failed = results.find((result) => result.status === 'rejected');
+    if (failed) throw failed.reason;
+    return found.length;
   }
 
   #check(id: string): void {
     if (!VALID_ID.test(id)) throw new BadRequest('invalid shard id');
   }
 
-  #name(id: string): string {
-    return `${this.#options.project}-shard-${id}`;
-  }
-
   async #create(id: string, token: string): Promise<string> {
     const { docker, image, network, gatewayUrl, project } = this.#options;
-    const name = this.#name(id);
+    const name = `${project}-shard-${id}`;
+    this.#imageId ??= await docker.imageId(image);
     const container = await docker.create(name, {
-      Image: image,
+      Image: this.#imageId,
       Cmd: ['node', 'src/shard/main.ts'],
       Env: [`SHARD_ID=${id}`, `SHARD_TOKEN=${token}`, `GATEWAY_URL=${gatewayUrl}`],
       User: 'node',
-      Labels: { [LABEL]: project },
+      Labels: { [PROJECT_LABEL]: project, [SHARD_LABEL]: id },
       HostConfig: {
         AutoRemove: true,
         Init: true,

@@ -86,7 +86,9 @@ function onStatus(msg) {
 
   const slider = $('bots');
   slider.max = msg.bots.max;
-  if (!editing) {
+  // Round numbers are easier to pick, but every limit must be reachable.
+  slider.step = msg.bots.max % 10 ? 1 : 10;
+  if (!wanted) {
     slider.value = msg.bots.count;
     $('botCount').textContent = msg.bots.count;
     $('gather').checked = msg.bots.gather !== null;
@@ -113,7 +115,7 @@ function onStatus(msg) {
       if (region.stuck) {
         const note = document.createElement('span');
         note.className = 'stuck';
-        note.textContent = 'Already as small as a region can be';
+        note.textContent = 'Too small or too packed to split again';
         row.append(note);
       }
       return row;
@@ -131,26 +133,38 @@ function onStatus(msg) {
   );
 }
 
-let editing = false;
-let editTimer = 0;
-async function orderBots() {
+/** What the user chose and the gateway has not confirmed yet. Until then the controls ignore what the gateway says. */
+let wanted = null;
+let ordering = false;
+let orderTimer = 0;
+function chooseBots() {
   $('botCount').textContent = $('bots').value;
-  editing = true;
-  clearTimeout(editTimer);
-  editTimer = setTimeout(async () => {
+  wanted = { count: Number($('bots').value), gather: $('gather').checked };
+  clearTimeout(orderTimer);
+  orderTimer = setTimeout(orderBots, 150);
+}
+async function orderBots() {
+  // One request at a time, so the last choice is also the last to arrive.
+  if (ordering) return;
+  ordering = true;
+  while (wanted) {
+    const order = wanted;
     try {
-      await fetch('/api/bots', {
+      const res = await fetch('/api/bots', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ count: Number($('bots').value), gather: $('gather').checked }),
+        body: JSON.stringify(order),
       });
-    } finally {
-      editing = false;
+      if (!res.ok) console.warn('the gateway refused', order, await res.text());
+    } catch {
+      // Not reachable. The next status puts the controls back to what is really happening.
     }
-  }, 150);
+    if (wanted === order) wanted = null;
+  }
+  ordering = false;
 }
-$('bots').addEventListener('input', orderBots);
-$('gather').addEventListener('change', orderBots);
+$('bots').addEventListener('input', chooseBots);
+$('gather').addEventListener('change', chooseBots);
 
 /* ---- playing ---- */
 

@@ -47,9 +47,12 @@ server.listen(envInt('PORT', 7100, 1, 65535), () => console.log('spawner ready')
 // `docker compose down` does not know the shard containers. They must be gone before it removes the network.
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.once(signal, () => {
-    shards
-      .stop()
-      .catch((error: unknown) => console.error('could not remove every shard', error))
-      .finally(() => process.exit(0));
+    shards.stop().then(
+      () => process.exit(0),
+      (error: unknown) => {
+        console.error('could not remove every shard', error);
+        process.exit(1);
+      },
+    );
   });
 }

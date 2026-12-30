@@ -19,16 +19,27 @@ const GOOD_BALANCE = 0.3;
 /** Below this the split would not relieve anybody. */
 const MIN_BALANCE = 0.1;
 
+/** The cut on one axis that shares the players most evenly, in the middle of the gap between the two groups. */
 function cutOn(axis: 'x' | 'y', rect: Rect, players: readonly Point[], minRegion: number) {
   const start = rect[axis];
   const size = axis === 'x' ? rect.w : rect.h;
   if (size < minRegion * 2) return null;
+  const inside = (at: number): number => Math.min(Math.max(at, start + minRegion), start + size - minRegion);
   const sorted = players.map((p) => p[axis]).sort((a, b) => a - b);
-  const mid = sorted.length >> 1;
-  const median = (sorted[mid - 1]! + sorted[mid]!) / 2;
-  const at = Math.round(Math.min(Math.max(median, start + minRegion), start + size - minRegion));
-  const before = sorted.filter((v) => v < at).length;
-  return { cut: { axis, at } satisfies Cut, balance: Math.min(before, sorted.length - before) / sorted.length };
+  const total = sorted.length;
+  // Moving the cut to the right only ever adds players to the first half. So the best whole number is either the first
+  // one that has at least half of them before it, or the one just below. They differ when players share a position.
+  const past = Math.floor(sorted[Math.ceil(total / 2) - 1]!) + 1;
+  const [best] = [past, past - 1]
+    .map((at) => {
+      const before = sorted.filter((v) => v < inside(at)).length;
+      return { before, balance: Math.min(before, total - before) / total };
+    })
+    .sort((a, b) => b.balance - a.balance);
+  const { before, balance } = best!;
+  if (balance === 0) return null;
+  const at = inside(Math.round((sorted[before - 1]! + sorted[before]!) / 2));
+  return { cut: { axis, at } satisfies Cut, balance };
 }
 
 /** Where to split a region so both halves get a fair share of its players, or null if no cut would help. */

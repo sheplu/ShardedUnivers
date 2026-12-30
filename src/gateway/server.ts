@@ -161,9 +161,13 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
     // Browsers let any site open a WebSocket to localhost, but always say which site it was. Bots send no origin.
     verifyClient: ({ origin, req }: { origin?: string; req: http.IncomingMessage }) => !origin || URL.parse(origin)?.host === req.headers.host,
   });
+  /** For what is sent once and cannot be missed. */
   const send = (client: Client, msg: ToPlayer | string): void => {
-    if (client.ws.readyState !== WebSocket.OPEN || client.ws.bufferedAmount > MAX_BUFFERED) return;
-    client.ws.send(typeof msg === 'string' ? msg : JSON.stringify(msg), () => {});
+    if (client.ws.readyState === WebSocket.OPEN) client.ws.send(typeof msg === 'string' ? msg : JSON.stringify(msg), () => {});
+  };
+  /** For what is repeated anyway. */
+  const update = (client: Client, msg: ToPlayer | string): void => {
+    if (client.ws.bufferedAmount <= MAX_BUFFERED) send(client, msg);
   };
 
   players.on('connection', (ws) => {
@@ -199,13 +203,13 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
     for (const client of clients) {
       if (client.watching) {
         whole ??= JSON.stringify({ t: 'state', players: everyone, orbs } satisfies ToPlayer);
-        send(client, whole);
+        update(client, whole);
         continue;
       }
       const me = client.id ? world.players.get(client.id)?.state : undefined;
       if (!me) continue;
       const near = (x: number, y: number): boolean => Math.abs(x - me.x) <= VIEW.x && Math.abs(y - me.y) <= VIEW.y;
-      send(client, {
+      update(client, {
         t: 'state',
         players: everyone.filter((p) => p[0] === me.id || near(p[2], p[3])),
         orbs: orbs.filter((orb) => near(orb[0], orb[1])),
@@ -216,7 +220,7 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
   function broadcastStatus(): void {
     let text: string | undefined;
     for (const client of clients) {
-      if (client.watching) send(client, (text ??= JSON.stringify(status())));
+      if (client.watching) update(client, (text ??= JSON.stringify(status())));
     }
   }
 
@@ -233,8 +237,9 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
   const shardServer = http.createServer((_req, res) => sendJson(res, 404, { error: 'not found' }));
   const shards = new WebSocketServer({ server: shardServer, maxPayload: 16 * 1024 * 1024, perMessageDeflate: false });
   shards.on('connection', (ws, req) => {
-    const params = new URL(req.url ?? '/', 'http://gateway').searchParams;
-    world.attachShard(ws, params.get('id') ?? '', params.get('token') ?? '');
+    // Not `new URL`, which throws on some targets that HTTP allows, such as `//`.
+    const params = URL.parse(req.url ?? '/', 'http://gateway')?.searchParams;
+    world.attachShard(ws, params?.get('id') ?? '', params?.get('token') ?? '');
   });
 
   const playerPort = await listen(playerServer, options.playerPort);

@@ -4,12 +4,15 @@ import { execFile } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
-import { type Status, type ToPlayer } from '../src/common/protocol.ts';
+import { contains } from '../src/common/geometry.ts';
+import { type FromPlayer, type Status, type ToPlayer } from '../src/common/protocol.ts';
 
 const PROJECT = 'shardedunivers-e2e';
 const PORT = process.env.E2E_PORT ?? '18080';
 const URL_BASE = `http://127.0.0.1:${PORT}`;
 const BOTS = 150;
+const WORLD = { w: 3200, h: 2000 };
+/** Every setting, so that neither the shell nor an .env file changes what is tested. */
 const env = {
   ...process.env,
   PORT,
@@ -17,6 +20,12 @@ const env = {
   SPLIT_AT: '20',
   MERGE_AT: '8',
   MAX_SHARDS: '16',
+  MIN_REGION: '160',
+  MAX_PLAYERS: '1000',
+  MAX_BOTS: '400',
+  WORLD_WIDTH: String(WORLD.w),
+  WORLD_HEIGHT: String(WORLD.h),
+  ORB_DENSITY: '60',
   SPLIT_COOLDOWN_MS: '1000',
   MERGE_COOLDOWN_MS: '2000',
 };
@@ -71,49 +80,103 @@ const consistent = async (players: number): Promise<boolean> => {
   return live(s) > 0 && containers.length === s.regions.length && s.players === players && inRegions === players;
 };
 
-/** A player who walks across the whole map and notes anything that would look wrong on screen. */
-function walker(): { biggestStep: number; longestGap: number; updates: number; score: number; lostScore: boolean; close: () => void } {
-  const ws = new WebSocket(`ws://127.0.0.1:${PORT}/play`);
-  const seen = { biggestStep: 0, longestGap: 0, updates: 0, score: 0, lostScore: false, close: () => ws.close() };
-  let id = '';
-  let seenAt = 0;
-  let at: { x: number; y: number } | null = null;
-  let heading = { dx: 0.8, dy: 0.6 };
-  ws.on('open', () => ws.send(JSON.stringify({ t: 'join', name: 'walker' })));
-  ws.on('message', (data) => {
-    const msg = JSON.parse(String(data)) as ToPlayer;
-    if (msg.t === 'joined') {
-      id = msg.id;
-      ws.send(JSON.stringify({ t: 'input', ...heading }));
-    }
-    if (msg.t !== 'state' || !id) return;
-    const me = msg.players.find((p) => p[0] === id);
+/** A player socket that fails the test when it is lost, instead of ending this process before the clean-up. */
+class Visitor {
+  id = '';
+  /** Everybody this socket was last told about. */
+  seen = new Map<string, { x: number; y: number; score: number }>();
+  lost: string | null = null;
+  readonly #ws = new WebSocket(`ws://127.0.0.1:${PORT}/play`);
+  #leaving = false;
+
+  constructor(hello: FromPlayer) {
+    this.#ws.on('open', () => this.send(hello));
+    this.#ws.on('error', (error) => (this.lost ??= error.message));
+    this.#ws.on('close', (code) => {
+      if (!this.#leaving) this.lost ??= `closed with code ${code}`;
+    });
+    this.#ws.on('message', (data) => {
+      const msg = JSON.parse(String(data)) as ToPlayer;
+      if (msg.t === 'joined') this.id = msg.id;
+      if (msg.t !== 'state') return;
+      this.seen = new Map(msg.players.map(([id, , x, y, score]) => [id, { x, y, score }]));
+      this.onState();
+    });
+  }
+
+  onState(): void {}
+
+  send(msg: FromPlayer): void {
+    this.#ws.send(JSON.stringify(msg));
+  }
+
+  close(): void {
+    this.#leaving = true;
+    this.#ws.close();
+  }
+}
+
+/** Walks across the whole map and notes anything that would look wrong on screen. */
+class Walker extends Visitor {
+  updates = 0;
+  walked = 0;
+  biggestStep = 0;
+  longestGap = 0;
+  /** Biggest drop in score. A crash may undo what was collected in the last instant, nothing more. */
+  lostScore = 0;
+  #seenAt = 0;
+  #at: { x: number; y: number; score: number } | null = null;
+  #heading = { dx: 0, dy: 0 };
+
+  constructor() {
+    super({ t: 'join', name: 'walker' });
+  }
+
+  override onState(): void {
+    const me = this.seen.get(this.id);
     if (!me) return;
     const now = performance.now();
-    if (at) seen.longestGap = Math.max(seen.longestGap, now - seenAt);
-    seenAt = now;
-    const [, , x, y, score] = me;
-    if (at) seen.biggestStep = Math.max(seen.biggestStep, Math.hypot(x - at.x, y - at.y));
-    if (score < seen.score) seen.lostScore = true;
-    seen.score = score;
-    seen.updates++;
-    at = { x, y };
-    const turned = {
-      dx: x < 50 ? Math.abs(heading.dx) : x > 3150 ? -Math.abs(heading.dx) : heading.dx,
-      dy: y < 50 ? Math.abs(heading.dy) : y > 1950 ? -Math.abs(heading.dy) : heading.dy,
-    };
-    if (turned.dx === heading.dx && turned.dy === heading.dy) return;
-    heading = turned;
-    ws.send(JSON.stringify({ t: 'input', ...heading }));
-  });
-  return seen;
+    if (this.#at) {
+      const step = Math.hypot(me.x - this.#at.x, me.y - this.#at.y);
+      this.walked += step;
+      this.biggestStep = Math.max(this.biggestStep, step);
+      this.longestGap = Math.max(this.longestGap, now - this.#seenAt);
+      this.lostScore = Math.max(this.lostScore, this.#at.score - me.score);
+    }
+    this.updates++;
+    this.#seenAt = now;
+    this.#at = me;
+    const bounce = (at: number, size: number, speed: number, first: number): number =>
+      at < 50 ? Math.abs(speed || first) : at > size - 50 ? -Math.abs(speed || first) : speed || first;
+    const dx = bounce(me.x, WORLD.w, this.#heading.dx, 0.8);
+    const dy = bounce(me.y, WORLD.h, this.#heading.dy, 0.6);
+    if (dx === this.#heading.dx && dy === this.#heading.dy) return;
+    this.#heading = { dx, dy };
+    this.send({ t: 'input', dx, dy });
+  }
+
+  check(): void {
+    // Also counts the time since the last update, or a walker who vanished for good would go unnoticed.
+    const gap = Math.max(this.longestGap, performance.now() - this.#seenAt);
+    console.log(
+      `    walker: ${this.updates} updates, ${this.walked.toFixed(0)} units, biggest step ${this.biggestStep.toFixed(1)}, longest gap ${gap.toFixed(0)} ms, score ${this.#at?.score}`,
+    );
+    assert.equal(this.lost, null, `the walker was disconnected: ${this.lost}`);
+    assert.ok(this.updates > 50);
+    assert.ok(gap < 1_000, `the walker saw nothing for ${gap} ms`);
+    // 22 units per update at full speed. Anything near a region's size would be a visible jump.
+    assert.ok(this.biggestStep < 90, `the walker jumped ${this.biggestStep} units`);
+    assert.ok(this.walked / this.updates > 10, 'the walker keeps walking');
+    assert.ok(this.lostScore <= 1, `the walker lost ${this.lostScore} points`);
+  }
 }
 
 async function main(): Promise<void> {
   await compose('up', '--build', '--detach', '--quiet-pull');
   await until('one map on one server', async () => live(await status()) === 1 && (await consistent(0)));
 
-  const me = walker();
+  const me = new Walker();
+  const watcher = new Visitor({ t: 'watch' });
   await bots(BOTS, false);
   await until(`${BOTS} players make it split at least 6 times`, async () => live(await status()) >= 7 && (await consistent(BOTS + 1)), 90);
 
@@ -128,28 +191,41 @@ async function main(): Promise<void> {
   );
 
   await sleep(3_000);
-  console.log(`    walker: ${me.updates} updates, biggest step ${me.biggestStep.toFixed(1)} units, longest gap ${me.longestGap.toFixed(0)} ms, score ${me.score}`);
-  assert.ok(me.longestGap < 1_000, `the walker saw nothing for ${me.longestGap} ms`);
-  assert.equal(me.lostScore, false, 'the walker never loses score');
-  assert.ok(me.updates > 50);
-  // 22 units per update at full speed. Anything near a region's size would be a visible jump.
-  assert.ok(me.biggestStep < 90, `the walker jumped ${me.biggestStep} units`);
+  me.check();
 
+  // Walking about again: whoever stands still after a crash is then really stuck.
+  await bots(BOTS, false);
+  await sleep(3_000);
   for (const how of ['kill', 'pause'] as const) {
     // The busiest one, so that players really are on it.
     const busiest = (await status()).regions.sort((x, y) => y.players - x.players)[0]!;
     const victim = busiest.container!;
+    const before = new Map([...watcher.seen].filter(([, p]) => contains(busiest.rect, p)));
+    assert.ok(before.size > 5, `only ${before.size} players on the busiest server`);
     await docker(how, victim);
     await until(`docker ${how} of the server with ${busiest.players} players: replaced, nobody lost`, async () => {
       const s = await status();
       const replaced = s.regions.every((r) => r.container !== victim) && s.events.some((e) => e.text.startsWith(`${busiest.shard} is gone`));
       return replaced && !(await shardContainers()).includes(victim) && (await consistent(BOTS + 1));
     });
+    const after = new Map([...before.keys()].map((id) => [id, watcher.seen.get(id)]));
+    for (const [id, { score }] of before) {
+      assert.ok(after.has(id) && after.get(id), `player ${id} is gone`);
+      assert.ok(after.get(id)!.score >= score - 1, `player ${id} had ${score} points, now ${after.get(id)!.score}`);
+    }
+    await until(`its ${before.size} players walk again`, async () =>
+      [...after].every(([id, from]) => {
+        const now = watcher.seen.get(id);
+        return now && Math.hypot(now.x - from!.x, now.y - from!.y) > 5;
+      }), 10);
   }
+  me.check();
 
   await bots(0, false);
   await until('everybody leaves: one server again', async () => live(await status()) === 1 && (await consistent(1)), 120);
-  me.close();
+  me.check();
+  assert.equal(watcher.lost, null);
+  for (const visitor of [me, watcher]) visitor.close();
 
   await bots(BOTS, false);
   await until('growing again', async () => live(await status()) >= 2);
@@ -163,7 +239,8 @@ try {
   console.error(error);
   console.error(await compose('logs', '--tail', '60').catch(String));
 }
-await compose('down', '--volumes');
+// This project has its own image tag, so removing the image touches nothing else.
+await compose('down', '--volumes', '--rmi', 'all');
 const left = [...(await shardContainers()), ...lines(await docker('network', 'ls', '--filter', `name=${PROJECT}`, '--format', '{{.Name}}'))];
 if (left.length) {
   console.error(`down left something behind: ${left.join(', ')}`);

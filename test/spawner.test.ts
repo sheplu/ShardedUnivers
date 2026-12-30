@@ -10,6 +10,9 @@ import { ShardContainers } from '../src/spawner/shards.ts';
 
 /** A Docker Engine that only remembers containers, listening on a real unix socket. */
 async function fakeDocker(t: TestContext, { createMs = 0, startStatus = 204 } = {}) {
+  /** Containers that Docker refuses to remove, and how often it still will. */
+  const refusals = new Map<string, number>();
+  const image = { id: 'sha256:first' };
   const dir = await mkdtemp(join(tmpdir(), 'spawner-'));
   const containers = new Map<string, { name: string; spec: Record<string, any> }>();
   let created = 0;
@@ -21,16 +24,23 @@ async function fakeDocker(t: TestContext, { createMs = 0, startStatus = 204 } = 
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk as Buffer);
       await sleep(createMs);
+      if ([...containers.values()].some((c) => c.name === url.searchParams.get('name'))) return answer(409, { message: 'name in use' });
       const Id = `c${++created}`;
       containers.set(Id, { name: url.searchParams.get('name')!, spec: JSON.parse(Buffer.concat(chunks).toString()) });
       answer(201, { Id });
     } else if (url.pathname === '/containers/json') {
-      const [label] = JSON.parse(url.searchParams.get('filters')!).label as string[];
-      const [key, value] = label!.split('=') as [string, string];
-      answer(200, [...containers].filter(([, c]) => c.spec.Labels?.[key] === value).map(([Id, c]) => ({ Id, Names: [`/${c.name}`] })));
-    } else if (req.method === 'POST') answer(startStatus, startStatus === 204 ? undefined : { message: 'no such network' });
+      const labels = (JSON.parse(url.searchParams.get('filters')!).label as string[]).map((label) => label.split('=') as [string, string]);
+      const matches = [...containers].filter(([, c]) => labels.every(([key, value]) => c.spec.Labels?.[key] === value));
+      answer(200, matches.map(([Id, c]) => ({ Id, Names: [`/${c.name}`] })));
+    } else if (url.pathname === '/images/img/json') answer(200, { Id: image.id });
+    else if (req.method === 'POST') answer(startStatus, startStatus === 204 ? undefined : { message: 'no such network' });
     else {
       const found = [...containers].find(([key, c]) => key === id || c.name === id);
+      const refuse = refusals.get(id) ?? 0;
+      if (refuse) {
+        refusals.set(id, refuse - 1);
+        return answer(500, { message: 'device is busy' });
+      }
       if (found) containers.delete(found[0]);
       answer(found ? 204 : 404);
     }
@@ -42,14 +52,14 @@ async function fakeDocker(t: TestContext, { createMs = 0, startStatus = 204 } = 
     await rm(dir, { recursive: true });
   });
   const shards = new ShardContainers({ docker: new Docker(socket), project: 'demo', image: 'img', network: 'net', gatewayUrl: 'ws://g' });
-  return { containers, shards };
+  return { containers, shards, refusals, image };
 }
 
 test('creates a locked-down container and lets the caller choose nothing but the id', async (t) => {
   const { containers, shards } = await fakeDocker(t);
   assert.equal(await shards.create('s1', 'secret'), 'demo-shard-s1');
   const { spec } = containers.get('c1')!;
-  assert.equal(spec.Image, 'img');
+  assert.equal(spec.Image, 'sha256:first');
   assert.equal(spec.HostConfig.NetworkMode, 'net');
   assert.equal(spec.HostConfig.ReadonlyRootfs, true);
   assert.deepEqual(spec.HostConfig.CapDrop, ['ALL']);
@@ -87,4 +97,48 @@ test('a container that cannot start is removed and the reason is passed on', asy
   const { containers, shards } = await fakeDocker(t, { startStatus: 404 });
   await assert.rejects(shards.create('s1', 'x'), /no such network/);
   assert.equal(containers.size, 0);
+});
+
+test('never touches a container that is not ours, even if it has the name we want', async (t) => {
+  const { containers, shards } = await fakeDocker(t);
+  containers.set('theirs', { name: 'demo-shard-s1', spec: {} });
+  containers.set('neighbour', { name: 'x', spec: { Labels: { 'shardedunivers.project': 'another', 'shardedunivers.shard': 's1' } } });
+  await assert.rejects(shards.create('s1', 'x'), /name in use/);
+  await shards.remove('s1');
+  await shards.removeAll();
+  assert.deepEqual([...containers.keys()], ['theirs', 'neighbour']);
+});
+
+test('removing one shard leaves the others alone', async (t) => {
+  const { containers, shards } = await fakeDocker(t);
+  for (const id of ['s1', 's2', 's11']) await shards.create(id, 'x');
+  await shards.remove('s1');
+  assert.deepEqual([...containers.values()].map((c) => c.name), ['demo-shard-s2', 'demo-shard-s11']);
+});
+
+test('an image that is built again is not mixed into a running world', async (t) => {
+  const { containers, shards, image } = await fakeDocker(t);
+  await shards.create('s1', 'x');
+  image.id = 'sha256:second';
+  await shards.create('s2', 'x');
+  assert.deepEqual([...containers.values()].map((c) => c.spec.Image), ['sha256:first', 'sha256:first']);
+});
+
+test('a container that resists does not save the others, and stopping tries again', async (t) => {
+  const { containers, shards, refusals } = await fakeDocker(t);
+  for (const id of ['s1', 's2', 's3']) await shards.create(id, 'x');
+  refusals.set('c1', 1);
+  await assert.rejects(shards.removeAll(), /busy/);
+  assert.deepEqual([...containers.keys()], ['c1'], 'the others are already gone when it reports the failure');
+  refusals.set('c1', 2);
+  await shards.stop();
+  assert.equal(containers.size, 0);
+});
+
+test('stopping gives up in the end, and says so', async (t) => {
+  const { containers, shards, refusals } = await fakeDocker(t);
+  await shards.create('s1', 'x');
+  refusals.set('c1', 100);
+  await assert.rejects(shards.stop(0), /busy/);
+  assert.equal(containers.size, 1);
 });

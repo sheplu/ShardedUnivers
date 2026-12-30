@@ -10,6 +10,8 @@ const ROAM_RADIUS = 120;
 const STEER_MS = 200;
 const JOINS_PER_POLL = 15;
 const POLL_MS = 250;
+/** Updates come many times per second. A bot that hears nothing for this long is not in the world, whatever its socket says. */
+const SILENCE_MS = 10_000;
 
 const gatewayUrl = envString('GATEWAY_URL');
 let orders: BotOrders = { count: 0, gather: null };
@@ -21,6 +23,8 @@ class Bot {
   #world: Rect | null = null;
   #target: Point | null = null;
   #steeredAt = 0;
+  /** When the gateway last said anything, or when this bot started to connect. */
+  heardAt = performance.now();
   /** Own spot in a gathered crowd, evenly spread over a disc. */
   readonly #spot: Point;
 
@@ -40,6 +44,7 @@ class Bot {
   }
 
   #onMessage(msg: ToPlayer): void {
+    this.heardAt = performance.now();
     if (msg.t === 'welcome') this.#world = msg.world;
     if (msg.t === 'joined') this.#id = msg.id;
     if (msg.t !== 'state' || performance.now() - this.#steeredAt < STEER_MS) return;
@@ -88,6 +93,7 @@ async function poll(): Promise<void> {
   } catch {
     // The gateway is starting or restarting: keep the last orders and try again.
   }
+  for (const bot of bots) if (performance.now() - bot.heardAt > SILENCE_MS) bot.ws.terminate();
   for (let i = 0; i < JOINS_PER_POLL && bots.size < orders.count; i++) bots.add(new Bot(`bot-${++named}`));
   for (const bot of [...bots].slice(orders.count)) bot.ws.terminate();
   setTimeout(() => void poll(), POLL_MS);

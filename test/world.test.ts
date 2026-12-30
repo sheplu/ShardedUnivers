@@ -57,8 +57,8 @@ interface Setup {
   world: World;
   shards: Map<string, PuppetShard>;
   removed: string[];
-  /** When false, new shards are requested but do not connect until `connect` is called. */
-  auto: { connect: boolean };
+  /** When `connect` is false, new shards are requested but do not connect until `connect` is called. */
+  auto: { connect: boolean; remove: boolean };
   connect: (id: string) => PuppetShard;
   shard: (id: string) => Promise<PuppetShard>;
   joinAt: (x: number, y?: number) => string;
@@ -68,7 +68,7 @@ function setup(t: TestContext, { silenceMs = 60_000, connectFirst = true } = {})
   const shards = new Map<string, PuppetShard>();
   const tokens = new Map<string, string>();
   const removed: string[] = [];
-  const auto = { connect: connectFirst };
+  const auto = { connect: connectFirst, remove: true };
   const connect = (id: string): PuppetShard => {
     const shard = new PuppetShard(id);
     shards.set(id, shard);
@@ -85,7 +85,10 @@ function setup(t: TestContext, { silenceMs = 60_000, connectFirst = true } = {})
         if (auto.connect) queueMicrotask(() => connect(id));
         return `container-${id}`;
       },
-      remove: async (id) => void removed.push(id),
+      remove: async (id) => {
+        if (!auto.remove) throw new Error('spawner is away');
+        removed.push(id);
+      },
     },
     spawnTimeoutMs: 150,
     silenceMs,
@@ -128,7 +131,12 @@ async function until(done: () => boolean, what: string): Promise<void> {
 
 const state = (s: Setup, id: string, over: Partial<PlayerState> = {}): PlayerState => ({ ...s.world.players.get(id)!.state, ...over });
 const handoff = (players: PlayerState[], orbs: Orb[] = []): FromShard => ({ t: 'handoff', players, orbs });
-const snapshot = (players: PlayerState[]): FromShard => ({ t: 'snapshot', players, tickMs: 0 });
+const snapshot = (players: PlayerState[], orbs?: Orb[]): FromShard => ({ t: 'snapshot', players, tickMs: 0, ...(orbs && { orbs }) });
+const orb = (id: string, x: number): Orb => ({ id, x, y: 10 });
+const byId = (orbs: Orb[]): Orb[] => orbs.toSorted((a, b) => a.id.localeCompare(b.id));
+/** Orbs a shard was given. */
+const given = (shard: PuppetShard): Orb[] => byId(shard.got.filter((m) => m.t === 'adopt').flatMap((m) => m.orbs));
+const fills = (shard: PuppetShard): boolean[] => shard.got.filter((m) => m.t === 'resize').map((m) => m.fillOrbs);
 
 /** Two regions cut at x = 500: s1 on the left, s2 on the right, all handoffs done. */
 async function twoShards(s: Setup): Promise<{ s1: PuppetShard; s2: PuppetShard; left: string[]; right: string[] }> {
@@ -339,16 +347,111 @@ test('a split is called off when the crowd leaves in the meantime', async (t) =>
 });
 
 test('a shard that sends garbage is replaced and nobody else is affected', async (t) => {
-  for (const bad of ['not json', 'null', '{"t":"snapshot","tickMs":1}', '{"t":"handoff","players":[null],"orbs":[]}']) {
+  const p = (over: string): string => `{"t":"snapshot","tickMs":1,"players":[{"id":"ID","name":"P","x":700,"y":5,"score":3},{${over}}]}`;
+  for (const bad of [
+    'not json',
+    'null',
+    '{"t":"nonsense"}',
+    '{"t":"snapshot","tickMs":1}',
+    '{"t":"snapshot","players":[]}',
+    '{"t":"snapshot","tickMs":1,"players":[],"orbs":[null]}',
+    '{"t":"snapshot","tickMs":1,"players":[],"orbs":[{"id":"o","x":"1","y":1}]}',
+    '{"t":"snapshot","tickMs":1,"players":[],"orbs":{}}',
+    '{"t":"handoff","players":[null],"orbs":[]}',
+    '{"t":"handoff","players":[]}',
+    p('"id":"x","x":1e999,"y":0,"score":0'),
+    p('"id":"x","x":1,"y":0'),
+    p('"x":1,"y":0,"score":0'),
+  ]) {
     const s = setup(t);
     const { s1, s2, left, right } = await twoShards(s);
-    s2.emit('message', bad);
+    s2.emit('message', bad.replace('ID', right[0]!));
     assert.equal(s2.open, false, bad);
+    assert.equal(s.world.players.get(right[0]!)!.state.score, 0, 'nothing of a bad message is used');
+    assert.ok(s.world.orbs().every((o) => Number.isFinite(o.x)));
     assert.equal(s1.open, true);
     const s3 = await s.shard('s3');
     assert.deepEqual(s3.ids(), right);
     assert.ok(left.every((id) => s.world.players.get(id)!.shard === 's1'));
   }
+});
+
+test('only the very first server creates orbs in bulk, even if it dies at once', async (t) => {
+  const s = setup(t);
+  const s1 = await s.shard('s1');
+  s1.say(snapshot([], []));
+  s1.terminate();
+  const s2 = await s.shard('s2');
+  assert.deepEqual([fills(s1), fills(s2)], [[true], [true]], 'nothing existed yet');
+  s2.say(snapshot([], [orb('a', 100), orb('b', 900)]));
+  s2.terminate();
+  assert.deepEqual(byId(s.world.orbs()), [orb('a', 100), orb('b', 900)], 'still shown while there is no server');
+  const s3 = await s.shard('s3');
+  assert.deepEqual(fills(s3), [false]);
+  assert.deepEqual(given(s3), [orb('a', 100), orb('b', 900)]);
+  assert.deepEqual(byId(s.world.orbs()), [orb('a', 100), orb('b', 900)]);
+});
+
+test('no orb is lost or doubled when a shard dies in the middle of a split', async (t) => {
+  const all = [orb('a', 100), orb('b', 900)];
+  for (const victim of ['old', 'new'] as const) {
+    const s = setup(t);
+    const s1 = await s.shard('s1');
+    s1.say(snapshot([], all));
+    for (const x of [100, 200, 400, 600, 800, 900]) s.joinAt(x);
+    const s2 = await s.shard('s2');
+    // The cut is made, but s1 has not handed anything over yet.
+    if (victim === 'old') s1.terminate();
+    else {
+      s2.terminate();
+      s1.say(handoff([], [all[1]!]));
+    }
+    assert.deepEqual(byId(s.world.orbs()), all, victim);
+    const s3 = await s.shard('s3');
+    assert.deepEqual(given(s3), [victim === 'old' ? all[0] : all[1]]);
+    assert.deepEqual(byId(s.world.orbs()), all, victim);
+  }
+});
+
+test('no orb is lost or doubled when the survivor of a merge dies, whoever is faster', async (t) => {
+  const all = [orb('a', 100), orb('b', 900)];
+  for (const first of ['handoff', 'recovery'] as const) {
+    const s = setup(t);
+    const { s1, s2, b } = await merging(s);
+    s1.say(snapshot([], [all[0]!]));
+    s2.say(snapshot([state(s, b)], [all[1]!]));
+    s1.terminate();
+    if (first === 'recovery') await s.shard('s3');
+    s2.say(handoff([state(s, b)], [all[1]!]));
+    s2.say({ t: 'drained' });
+    const s3 = await s.shard('s3');
+    assert.deepEqual(given(s3), all, first);
+    assert.deepEqual(fills(s3), [false]);
+    assert.deepEqual(byId(s.world.orbs()), all, first);
+  }
+});
+
+test('a container that could not be removed is removed later', async (t) => {
+  const s = setup(t);
+  const s1 = await s.shard('s1');
+  s.auto.remove = false;
+  s1.terminate();
+  await s.shard('s2');
+  await sleep(60);
+  assert.deepEqual(s.removed, []);
+  assert.equal(s.world.events.filter((e) => e.text.includes('could not remove s1')).length, 1, 'said once, not at every try');
+  s.auto.remove = true;
+  await until(() => s.removed.includes('s1'), 's1 is removed');
+  await sleep(60);
+  assert.deepEqual(s.removed, ['s1']);
+});
+
+test('two players never get the same id', (t) => {
+  const s = setup(t, { connectFirst: false });
+  const ids = ['aaaaaaaa-1', 'aaaaaaaa-2', 'aaaaaaaa-3', 'bbbbbbbb-1'];
+  t.mock.method(crypto, 'randomUUID', () => ids.shift()!);
+  assert.deepEqual([s.joinAt(1), s.joinAt(2)], ['aaaaaaaa', 'bbbbbbbb']);
+  assert.equal(s.world.players.size, 2);
 });
 
 test('refuses a shard nobody asked for or with a wrong token', async (t) => {
@@ -368,14 +471,16 @@ test('refuses a shard nobody asked for or with a wrong token', async (t) => {
   assert.equal(s1.open, true);
 });
 
-test('refuses settings that would make regions flap or could never split', () => {
-  const make = (limits: Partial<Limits>): World =>
+test('refuses settings that cannot work', () => {
+  const make = (limits: Partial<Limits>, orbDensity = 0): World =>
     new World({
       world: { x: 0, y: 0, w: 1000, h: 1000 },
-      orbDensity: 0,
+      orbDensity,
       limits: { ...LIMITS, ...limits },
       spawner: { create: async () => '', remove: async () => {} },
     });
   assert.throws(() => make({ mergeAt: 4 }), /MERGE_AT/);
   assert.throws(() => make({ minRegion: 501 }), /MIN_REGION/);
+  assert.throws(() => make({}, 10_001), /ORB_DENSITY/);
+  make({}, 10_000);
 });

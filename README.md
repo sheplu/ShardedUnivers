@@ -57,8 +57,8 @@ simulating the player and sends its state. The gateway records the new owner, th
 latest input. Each shard has a single ordered connection to the gateway, which makes all ownership changes one at a time,
 so a player always has exactly one owner.
 
-**When a shard dies** the gateway cuts it off, starts another one, and gives it the players from its last known state.
-A closed connection is noticed at once, a frozen container after 3 seconds.
+**When a shard dies** the gateway cuts it off, starts another one, and gives it the players and dots from its last known
+state. A closed connection is noticed at once, a frozen container after 3 seconds.
 
 The code to read first is [`src/gateway/world.ts`](src/gateway/world.ts).
 
@@ -75,7 +75,7 @@ Environment variables for `docker compose up`:
 | `MIN_REGION` | 160 | Smallest width or height of a region |
 | `SPLIT_COOLDOWN_MS`, `MERGE_COOLDOWN_MS` | 2000, 6000 | How long a region is left alone after it changed |
 | `WORLD_WIDTH`, `WORLD_HEIGHT` | 3200, 2000 | Size of the map |
-| `ORB_DENSITY` | 60 | Dots per million square units |
+| `ORB_DENSITY` | 60 | Dots per million square units. The gateway refuses to start with more than 10,000 on the map |
 | `MAX_PLAYERS`, `MAX_BOTS` | 1000, 400 | Limits |
 
 ## Development
